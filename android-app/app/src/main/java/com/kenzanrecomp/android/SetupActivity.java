@@ -2,6 +2,9 @@ package com.kenzanrecomp.android;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
@@ -19,15 +22,17 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileReader;
 
 public class SetupActivity extends Activity {
+    private static final int REQUEST_CODE_DRIVE_LOG = 1001;
 
     private TextView statusText;
+    private TextView driveStatusText;
     private Button launchBtn;
+    private Button driveLinkBtn;
     private Button permBtn;
     private String detectedRoot;
 
@@ -56,21 +61,21 @@ public class SetupActivity extends Activity {
         sub.setText("Static Recompilation • arm64-v8a • Vulkan • Gamepad + Multi-Touch");
         sub.setTextColor(Color.parseColor("#C62828"));
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        sub.setPadding(0, dp(2), 0, dp(14));
+        sub.setPadding(0, dp(2), 0, dp(12));
         root.addView(sub);
 
         statusText = new TextView(this);
         statusText.setTextColor(Color.parseColor("#E0E0E0"));
-        statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        statusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         statusText.setLineSpacing(dp(2), 1.0f);
-        statusText.setPadding(dp(14), dp(12), dp(14), dp(12));
+        statusText.setPadding(dp(14), dp(10), dp(14), dp(10));
         statusText.setBackgroundColor(Color.parseColor("#1E1E24"));
         root.addView(statusText);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, dp(16), 0, dp(8));
+        row.setPadding(0, dp(14), 0, dp(8));
         root.addView(row);
 
         launchBtn = makeButton("Launch Game (30 FPS)", "#B71C1C");
@@ -86,19 +91,38 @@ public class SetupActivity extends Activity {
 
         LinearLayout row2 = new LinearLayout(this);
         row2.setOrientation(LinearLayout.HORIZONTAL);
-        row2.setPadding(0, dp(4), 0, dp(8));
+        row2.setPadding(0, dp(4), 0, dp(6));
         root.addView(row2);
 
-        permBtn = makeButton("Grant All-Files Access (/sdcard/Kenzan)", "#2E7D32");
-        permBtn.setOnClickListener(v -> requestStoragePermission());
-        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f);
-        lp3.rightMargin = dp(10);
-        row2.addView(permBtn, lp3);
+        driveLinkBtn = makeButton("Link Auto-Sync Log (Drive)", "#1565C0");
+        driveLinkBtn.setOnClickListener(v -> linkDriveLogFile());
+        LinearLayout.LayoutParams d1 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f);
+        d1.rightMargin = dp(8);
+        row2.addView(driveLinkBtn, d1);
+
+        Button driveSendBtn = makeButton("Send Log to Drive", "#00695C");
+        driveSendBtn.setOnClickListener(v -> sendLogToDrive());
+        LinearLayout.LayoutParams d2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
+        d2.rightMargin = dp(8);
+        row2.addView(driveSendBtn, d2);
 
         Button logBtn = makeButton("View Last Log", "#455A64");
         logBtn.setOnClickListener(v -> showLastLog());
-        LinearLayout.LayoutParams lp4 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f);
-        row2.addView(logBtn, lp4);
+        LinearLayout.LayoutParams d3 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f);
+        row2.addView(logBtn, d3);
+
+        driveStatusText = new TextView(this);
+        driveStatusText.setTextColor(Color.parseColor("#B0BEC5"));
+        driveStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        driveStatusText.setPadding(dp(4), dp(2), dp(4), dp(8));
+        root.addView(driveStatusText);
+
+        permBtn = makeButton("Grant All-Files Access (/sdcard/Kenzan)", "#2E7D32");
+        permBtn.setOnClickListener(v -> requestStoragePermission());
+        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        pLp.bottomMargin = dp(8);
+        root.addView(permBtn, pLp);
 
         TextView controls = new TextView(this);
         controls.setText(
@@ -109,7 +133,7 @@ public class SetupActivity extends Activity {
         );
         controls.setTextColor(Color.parseColor("#B0B0B8"));
         controls.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        controls.setPadding(0, dp(10), 0, 0);
+        controls.setPadding(0, dp(6), 0, 0);
         root.addView(controls);
 
         setContentView(scroll);
@@ -119,6 +143,8 @@ public class SetupActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshStatus();
+        refreshDriveStatus();
+        DriveLogSync.syncIfNeededAsync(this, false, () -> runOnUiThread(this::refreshDriveStatus));
     }
 
     private File getPrimaryGameDir() {
@@ -127,8 +153,71 @@ public class SetupActivity extends Activity {
     }
 
     private File getLogDir() {
-        File ext = getExternalFilesDir(null);
-        return new File(ext != null ? ext : getFilesDir(), "logs");
+        return DriveLogSync.getLogDir(this);
+    }
+
+    private void refreshDriveStatus() {
+        boolean linked = DriveLogSync.hasLinkedUri(this);
+        driveStatusText.setText(DriveLogSync.getStatusText(this));
+        driveStatusText.setTextColor(Color.parseColor(linked ? "#81C784" : "#B0BEC5"));
+        driveLinkBtn.setText(linked ? "Drive Auto-Sync: ON (Change)" : "Link Auto-Sync Log (Drive)");
+        driveLinkBtn.setBackgroundColor(Color.parseColor(linked ? "#2E7D32" : "#1565C0"));
+    }
+
+    private void linkDriveLogFile() {
+        try {
+            Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_TITLE, DriveLogSync.COMBINED_NAME);
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(i, REQUEST_CODE_DRIVE_LOG);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not open file picker: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_CODE_DRIVE_LOG && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            DriveLogSync.saveLinkedUri(this, uri);
+            refreshDriveStatus();
+            Toast.makeText(this, "Drive log auto-sync linked! Uploading latest log...", Toast.LENGTH_SHORT).show();
+            DriveLogSync.syncIfNeededAsync(this, true, () -> runOnUiThread(() -> {
+                refreshDriveStatus();
+                Toast.makeText(this, DriveLogSync.getStatusText(this), Toast.LENGTH_SHORT).show();
+            }));
+        }
+    }
+
+    private void sendLogToDrive() {
+        File combined = DriveLogSync.buildCombinedLogFile(this);
+        if (combined == null || !combined.isFile()) {
+            Toast.makeText(this, "No logs found yet. Launch the game first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_SUBJECT, DriveLogSync.COMBINED_NAME);
+        send.putExtra(Intent.EXTRA_STREAM, LogFileProvider.LOG_URI);
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            send.setPackage("com.google.android.apps.docs");
+            if (send.resolveActivity(getPackageManager()) != null) {
+                startActivity(send);
+                return;
+            }
+        } catch (Exception ignored) {}
+        send.setPackage(null);
+        try {
+            startActivity(Intent.createChooser(send, "Send Kenzan Log to Drive"));
+        } catch (Exception e) {
+            Toast.makeText(this, "Share failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
     }
 
     private void refreshStatus() {
@@ -192,13 +281,12 @@ public class SetupActivity extends Activity {
     private void showLastLog() {
         File errFile = new File(getLogDir(), "last_run_err.txt");
         File outFile = new File(getLogDir(), "last_run_out.txt");
-        StringBuilder sb = new StringBuilder();
-        appendTail(sb, "=== last_run_err.txt ===", errFile, 8000);
-        appendTail(sb, "\n=== last_run_out.txt ===", outFile, 6000);
-        if (sb.length() == 0) sb.append("No logs found yet at ").append(getLogDir().getAbsolutePath());
+        String logText = DriveLogSync.readDisplayLog(errFile, outFile, 16000, 12000);
+        if (logText.isEmpty()) logText = "No logs found yet at " + getLogDir().getAbsolutePath();
+        final String copyText = logText;
 
         TextView tv = new TextView(this);
-        tv.setText(sb.toString());
+        tv.setText(logText);
         tv.setTextColor(Color.WHITE);
         tv.setTypeface(Typeface.MONOSPACE);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
@@ -210,26 +298,15 @@ public class SetupActivity extends Activity {
                 .setTitle("Last Run Logs")
                 .setView(sv)
                 .setPositiveButton("Close", null)
+                .setNeutralButton("Copy Log", (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Kenzan Log", copyText));
+                        Toast.makeText(this, "Log copied to clipboard", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("Send to Drive", (d, w) -> sendLogToDrive())
                 .show();
-    }
-
-    private void appendTail(StringBuilder sb, String header, File file, int maxChars) {
-        if (!file.isFile()) return;
-        StringBuilder content = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new FileReader(file))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                content.append(line).append('\n');
-            }
-        } catch (Exception e) {
-            content.append("Error reading file: ").append(e.getMessage());
-        }
-        sb.append(header).append('\n');
-        if (content.length() > maxChars) {
-            sb.append("...(truncated)...\n").append(content.substring(content.length() - maxChars));
-        } else {
-            sb.append(content);
-        }
     }
 
     private Button makeButton(String text, String hexColor) {
@@ -238,7 +315,7 @@ public class SetupActivity extends Activity {
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(Color.parseColor(hexColor));
         b.setAllCaps(false);
-        b.setPadding(dp(14), dp(12), dp(14), dp(12));
+        b.setPadding(dp(12), dp(11), dp(12), dp(11));
         return b;
     }
 

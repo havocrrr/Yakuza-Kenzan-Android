@@ -18,6 +18,7 @@ import java.io.InputStream;
 
 public class KenzanActivity extends SDLActivity {
     private static final String TAG = "KenzanRecomp";
+    private volatile boolean logSyncRunning = false;
 
     public static native void nativeSetTouchPadState(
             int buttons, int lx, int ly, int rx, int ry, int l2, int r2);
@@ -61,6 +62,25 @@ public class KenzanActivity extends SDLActivity {
                     RelativeLayout.LayoutParams.MATCH_PARENT);
             mLayout.addView(overlay, params);
         }
+
+        startPeriodicDriveLogSync();
+    }
+
+    private void startPeriodicDriveLogSync() {
+        logSyncRunning = true;
+        Thread syncThread = new Thread(() -> {
+            while (logSyncRunning) {
+                try {
+                    Thread.sleep(15000);
+                } catch (InterruptedException e) {
+                    break;
+                }
+                if (!logSyncRunning) break;
+                DriveLogSync.syncIfNeededAsync(getApplicationContext(), false, null);
+            }
+        }, "KenzanLogSyncTimer");
+        syncThread.setDaemon(true);
+        syncThread.start();
     }
 
     @Override
@@ -68,6 +88,19 @@ public class KenzanActivity extends SDLActivity {
         super.onResume();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         hideSystemUi();
+    }
+
+    @Override
+    protected void onPause() {
+        DriveLogSync.syncIfNeededAsync(getApplicationContext(), true, null);
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        logSyncRunning = false;
+        DriveLogSync.syncIfNeededAsync(getApplicationContext(), true, null);
+        super.onDestroy();
     }
 
     @Override
@@ -85,6 +118,18 @@ public class KenzanActivity extends SDLActivity {
                         | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
                         | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
                         | View.SYSTEM_UI_FLAG_FULLSCREEN);
+    }
+
+    private void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] children = f.listFiles();
+            if (children != null) {
+                for (File c : children) deleteRecursive(c);
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
     }
 
     private void setupEnvironmentBeforeNative() {
@@ -105,6 +150,7 @@ public class KenzanActivity extends SDLActivity {
         for (File d : new File[]{gamedata, hdd0, savedata, hdd0Game, trophies, mods, hdd1, flash, cache, logs, gameDefault}) {
             if (!d.exists()) d.mkdirs();
         }
+        deleteRecursive(new File(hdd1, "cache"));
 
         String vfsRoot = getIntent().getStringExtra("vfs_root");
         if (vfsRoot == null || vfsRoot.isEmpty()) {
@@ -123,6 +169,8 @@ public class KenzanActivity extends SDLActivity {
 
         String modPath = getApplicationInfo().nativeLibraryDir + "/libInfamous2Game.so";
         setEnv("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight");
+        setEnv("PS3_VERBOSE", "0");
+        setEnv("KZ_FLIPMARK", "1");
         setEnv("KZ_ANDROID_WORK_DIR", baseExt.getAbsolutePath());
         setEnv("PS3_GAMEDATA_ROOT", gamedata.getAbsolutePath());
         setEnv("PS3_VFS_ROOT", vfsRoot);

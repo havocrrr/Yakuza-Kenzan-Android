@@ -80,9 +80,12 @@ static void* kz_dump_thread(void* arg)
             const uint32_t inj = ppu_hle_inject_base;
             const uint32_t gctx = r32(0x104150F0u);
             uint32_t lab = r32(0xBE0328u - 0x3DC8u), exp_p = r32(0xBE0328u - 0x3E6Cu);
-            fprintf(stderr, "[kzdump] gcm put=%08X get=%08X ctx@0F800000 cb=%08X begin=%08X end=%08X cur=%08X "
+            const int gok = (gctx && gctx + 0x10u < 0xF0000000u);
+            fprintf(stderr, "[kzdump] gcm put=%08X get=%08X ctx@%08X cb=%08X begin=%08X end=%08X cur=%08X "
                     "label40=%08X label41=%08X fence@%08X=%08X expect@%08X=%08X\n",
-                    r32((inj + 0x2000u)), r32((inj + 0x2004u)), r32(gctx + 0xCu), r32(gctx), r32(gctx + 4u), r32(gctx + 8u),
+                    r32((inj + 0x2000u)), r32((inj + 0x2004u)), gctx,
+                    gok ? r32(gctx + 0xCu) : 0, gok ? r32(gctx) : 0,
+                    gok ? r32(gctx + 4u) : 0, gok ? r32(gctx + 8u) : 0,
                     r32((inj + 0x400u)), r32((inj + 0x410u)), lab, lab ? r32(lab) : 0,
                     exp_p, exp_p ? r32(exp_p) : 0);
             /* The words at get (IO offset 0 = EA 0x18E00000 for this title's ioAddr). */
@@ -597,5 +600,65 @@ extern "C" void kz_watch_arm_main(void)
     long fd = syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
     fprintf(stderr, "[kzwatch] armed on guest %08X (host %p): fd=%ld%s%s\n", s_kzw_ea, (void*)(uintptr_t)s_kzw_host, fd,
             fd < 0 ? " errno=" : "", fd < 0 ? strerror(errno) : "");
+}
+#endif
+
+#ifdef __ANDROID__
+extern "C" unsigned kz_coh_expire(int age_s);
+
+static void* kz_android_watchdog_thread(void*)
+{
+    static int expire = -1;
+    if (expire < 0) {
+        const char* e = getenv("KZ_COH_EXPIRE");
+        expire = !(e && *e == '0');
+    }
+    unsigned total_expired = 0;
+    unsigned last_flips = cellGcm_flip_request_count();
+    unsigned same_secs = 0;
+    unsigned elapsed = 0;
+    int stall_dumped = 0;
+    int snap_done = 0;
+    int dumps = 0;
+
+    for (;;) {
+        sleep(2);
+        elapsed += 2;
+        if (expire) {
+            const unsigned n = kz_coh_expire(3);
+            total_expired += n;
+            if (n && total_expired <= 2000)
+                fprintf(stderr, "[kzcoh] expired %u stale reserved pages (%u so far)\n", n, total_expired);
+        }
+        const unsigned flips = cellGcm_flip_request_count();
+        if (flips != last_flips) {
+            last_flips = flips;
+            same_secs = 0;
+            stall_dumped = 0;
+        } else {
+            same_secs += 2;
+        }
+        if (dumps < 4 && !snap_done && elapsed == 24) {
+            snap_done = 1;
+            dumps++;
+            fprintf(stderr, "[kzdump] snapshot at %u s (flips=%u)\n", elapsed, flips);
+            kz_dump_thread(nullptr);
+        } else if (dumps < 4 && elapsed >= 12 && same_secs >= 10 && !stall_dumped) {
+            stall_dumped = 1;
+            dumps++;
+            fprintf(stderr, "[kzdump] stall detected (flips=%u unchanged for %us)\n", flips, same_secs);
+            kz_dump_thread(nullptr);
+        }
+    }
+    return nullptr;
+}
+
+extern "C" void kz_watch_arm_main(void)
+{
+    static int started = 0;
+    if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQUIRE)) return;
+    pthread_t th;
+    if (pthread_create(&th, nullptr, kz_android_watchdog_thread, nullptr) == 0)
+        pthread_detach(th);
 }
 #endif

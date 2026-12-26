@@ -697,6 +697,8 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("KZ_FPS", "30");
     set_default("PS3_TITLE", "Ryu ga Gotoku Kenzan! (Android 30fps)");
     set_default("PS3_NP_STRICT_OFFLINE", "1");
+    set_default("PS3_VERBOSE", "0");
+    set_default("KZ_FLIPMARK", "1");
     set_default("GCM_SEMA_ACQUIRE", "1");
     set_default("GCM_SEMA_ACQUIRE_MS", "50");
     set_default("GCM_NO_TITLE_RECYCLE", "1");
@@ -720,8 +722,9 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
         snprintf(errp, sizeof errp, "%s/last_run_err.txt", logdir);
         freopen(outp, "w", stdout);
         freopen(errp, "w", stderr);
-        setvbuf(stdout, nullptr, _IONBF, 0);
-        setvbuf(stderr, nullptr, _IONBF, 0);
+        static char out_buf[4096], err_buf[4096];
+        setvbuf(stdout, out_buf, _IOLBF, sizeof out_buf);
+        setvbuf(stderr, err_buf, _IOLBF, sizeof err_buf);
     }
 
     static char eboot_buf[1024];
