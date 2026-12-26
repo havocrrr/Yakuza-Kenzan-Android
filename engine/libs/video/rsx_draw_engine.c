@@ -249,7 +249,19 @@ extern u32 ppu_vm_size;
 #define ENG_MAX_ZDEPTHS    64
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
 #define ENG_MAX_VTEXTURES  64
+#ifdef __ANDROID__
+#define ENG_MAX_PIPELINES  8192
+#define ENG_VC_SIZE        16384u
+#define ENG_IC_SIZE        8192u
+#define ENG_VC_BUDGET      (48ull << 20)
+#define ENG_IC_BUDGET      (16ull << 20)
+#else
 #define ENG_MAX_PIPELINES  32768   /* (rsx5) was 8192: the opening fight alone builds ~1200; pipelines are never evicted */
+#define ENG_VC_SIZE        65536u
+#define ENG_IC_SIZE        16384u
+#define ENG_VC_BUDGET      (512ull << 20)
+#define ENG_IC_BUDGET      (128ull << 20)
+#endif
 #define ENG_MAX_BATCHES    256
 #define ENG_VERT_STRIDE    (RSX_DSP_NUM_VERTEX_ATTR * 16u)
 #define ENG_INVALID        0xFFFFFFFFu
@@ -2927,7 +2939,7 @@ static u64 s_dlx_ts[2], s_dlx_pk[3];
  * signature, entry not tracked, no spans, more than two spans, tracking mode,
  * span too long; [7]: spans of the refused, summed) */
 static u64 s_dlx_pm[8], s_dlx_pn[8];
-static u64 s_dlx_psig[2][16384];   /* the last two signatures noted per index entry (ENG_IC_SIZE) */
+static u64 s_dlx_psig[2][ENG_IC_SIZE];   /* the last two signatures noted per index entry (ENG_IC_SIZE) */
 /* (fastdraw) PS3RECOMP_FASTDRAW2 (default 1; 0 = round 1 exactly): the pair
  * memo's ways in use (ENG_PAIR_WAYS, or 1) and the way eng_pair_try's hit came
  * from; s_fd_verify / the counters are rsx_draw_fast.inc's (tentative here). */
@@ -3012,7 +3024,11 @@ static u32 eng_tex_cap(void)
  * most ENG_TEX_DROP_MAX a miss, so a lowered limit is reached over a few
  * frames. The Vulkan backend lowers it on its own when the GPU's memory is
  * near its budget (rsx_draw_engine_tex_pressure; vk_vram.inc). */
+#ifdef __ANDROID__
+#define ENG_TEX_STALE 30u
+#else
 #define ENG_TEX_STALE 300u
+#endif
 #define ENG_TEX_DROP_MAX 64u
 static u64 s_tex_bytes;                       /* the entries' acct, summed */
 static volatile u64 s_tex_cap_bytes;          /* the setting, 0 = none */
@@ -3080,6 +3096,18 @@ static void eng_tex_make_room(u32 need)
         while (k && g.textures[cand[k - 1u]].last_use_serial > e->last_use_serial) { cand[k] = cand[k - 1u]; k--; }
         cand[k] = i;
     }
+#ifdef __ANDROID__
+    if (!nc) {
+        for (u32 i = 0; i < g.n_textures; i++) {
+            const eng_texture* e = &g.textures[i];
+            if (!e->handle || e->ws_frame + 4u > g.frames || e->icon_atlas) continue;
+            if (nc == ENG_TEX_DROP_MAX && e->last_use_serial >= g.textures[cand[nc - 1u]].last_use_serial) continue;
+            u32 k = nc < ENG_TEX_DROP_MAX ? nc++ : nc - 1u;
+            while (k && g.textures[cand[k - 1u]].last_use_serial > e->last_use_serial) { cand[k] = cand[k - 1u]; k--; }
+            cand[k] = i;
+        }
+    }
+#endif
     if (!nc) { s_tex_novictim_frame = g.frames; return; }   /* all in use: over the limit, as the scene needs */
     u64 freed = 0;
     u32 take = 0;
@@ -5105,8 +5133,6 @@ static int eng_pos_box(const u8* verts, const rsx_vertex_layout_plan* lay, u32 n
     }
     return b[0] <= b[1];
 }
-#define ENG_VC_SIZE   65536u
-#define ENG_VC_BUDGET (512ull << 20)
 static eng_vc_entry s_vc[ENG_VC_SIZE];
 static u32 s_vc_cursor;
 /* PS3RECOMP_ENG_PREFETCH (rsx3, default 1; 0 = off): a frame draws the same
@@ -5478,9 +5504,8 @@ typedef struct {
         u8 next;                 /* the way a new signature takes next */
     } pair;
 } __attribute__((aligned(64))) eng_ic_entry;
-#define ENG_IC_SIZE   16384u
-#define ENG_IC_BUDGET (128ull << 20)
 static eng_ic_entry s_ic[ENG_IC_SIZE];
+static u32 s_ic_cursor;
 static eng_ic_entry* s_ic_prev;   /* PS3RECOMP_ENG_PREFETCH (ENG_CACHE_PREDICT) */
 static int s_ic_want = -1, s_ic_applied = -2;
 /* The current draw: the entry its key found (and the content it hashed to),
@@ -5667,8 +5692,17 @@ static void eng_ic_after_draw(eng_ic_entry* e, u64 content, u32 n_draw)
     }
     if (e->seen && e->content == content && e->seen_frame != g.frames) {
         if (!e->ibuf && s_ic_ranged && (!dc.n_cuts || eng_ic_cuts_on()) && dc.refs_remapped && dc.n_refs &&
-            s_ic_bytes + (u64)n_draw * 4u > ENG_IC_BUDGET)
-            rsx_lim_event(RSX_LIM_ICACHE_MB, 0, "index cache byte budget: a list stays uncached (rebuilt every draw)");
+            s_ic_bytes + (u64)n_draw * 4u > ENG_IC_BUDGET) {
+            while (s_ic_bytes + (u64)n_draw * 4u > ENG_IC_BUDGET) {
+                u32 tries = 0;
+                for (; tries < ENG_IC_SIZE; tries++, s_ic_cursor = (s_ic_cursor + 1u) & (ENG_IC_SIZE - 1u))
+                    if (s_ic[s_ic_cursor].ibuf && s_ic[s_ic_cursor].last_frame + 2 < g.frames) break;
+                if (tries == ENG_IC_SIZE) break;
+                eng_ic_drop(&s_ic[s_ic_cursor]);
+            }
+            if (s_ic_bytes + (u64)n_draw * 4u > ENG_IC_BUDGET)
+                rsx_lim_event(RSX_LIM_ICACHE_MB, 0, "index cache byte budget: a list stays uncached (rebuilt every draw)");
+        }
         if (!e->ibuf && s_ic_ranged && (!dc.n_cuts || eng_ic_cuts_on()) && dc.refs_remapped && dc.n_refs &&
             s_ic_bytes + (u64)n_draw * 4u <= ENG_IC_BUDGET) {
             e->ibuf = g.be->vbuf_create(g.be->user, g.indices, n_draw * 4u);
@@ -5755,7 +5789,7 @@ static eng_vc_entry* eng_pair_try(const eng_ic_entry* e, u64 sig, const rsx_vert
         /* (fastdraw) PS3RECOMP_ENG_DELTA_STATS=2: why */
         const int r = !e->pair.sig[0] ? 0 : w == s_pair_ways ? 1 : 2;
         s_dlx_pm[r]++;
-        if (r == 1 && s_dlx_psig[1][(u32)(e - s_ic) & 16383u] == sig) s_dlx_pm[7]++;
+        if (r == 1 && s_dlx_psig[1][(u32)(e - s_ic) & (ENG_IC_SIZE - 1u)] == sig) s_dlx_pm[7]++;
         return NULL;
     }
     s_pair_way = w;
@@ -5782,7 +5816,7 @@ static void eng_pair_note(eng_ic_entry* e, const eng_vc_entry* ve, u64 sig, u32 
         if (w == s_pair_ways) { w = e->pair.next % s_pair_ways; e->pair.next = (u8)((w + 1u) % s_pair_ways); }
     }
     e->pair.sig[w] = 0;
-    { const u32 ei = (u32)(e - s_ic) & 16383u;   /* (fastdraw) DELTA_STATS=2: the signatures this entry was noted with */
+    { const u32 ei = (u32)(e - s_ic) & (ENG_IC_SIZE - 1u);   /* (fastdraw) DELTA_STATS=2: the signatures this entry was noted with */
       if (s_dlx_psig[0][ei] != sig) { s_dlx_psig[1][ei] = s_dlx_psig[0][ei]; s_dlx_psig[0][ei] = sig; } }
     if (!sig || !ve->wt_ok || !s_vcp_nm || s_vcp_nm > 2u || rsx_wt_mode() != 1) {
         s_dlx_pn[!sig ? 0 : !ve->wt_ok ? 1 : !s_vcp_nm ? 2 : s_vcp_nm > 2u ? 3 : 4]++;
@@ -9461,4 +9495,33 @@ u32 rsx_draw_engine_readback_center(void)
      * a host comparing the two wants them in the same order. */
     return ((u32)px[3] << 24) | ((u32)px[0] << 16) |
            ((u32)px[1] << 8)  |  (u32)px[2];
+}
+
+void rsx_draw_engine_trim_memory(int aggressive, unsigned* out_tex, unsigned* out_vb, unsigned* out_ib)
+{
+    const u32 age = aggressive ? 2u : 4u;
+    unsigned n_tex = 0, n_vb = 0, n_ib = 0;
+    for (u32 i = g.n_textures; i > 0; i--) {
+        const u32 idx = i - 1u;
+        const eng_texture* e = &g.textures[idx];
+        if (e->handle && !e->icon_atlas && e->ws_frame + age <= g.frames) {
+            eng_tex_drop(idx);
+            n_tex++;
+        }
+    }
+    for (u32 i = 0; i < ENG_VC_SIZE; i++) {
+        if (s_vc[i].vbuf && s_vc[i].last_frame + age <= g.frames) {
+            eng_vc_drop(&s_vc[i]);
+            n_vb++;
+        }
+    }
+    for (u32 i = 0; i < ENG_IC_SIZE; i++) {
+        if (s_ic[i].ibuf && s_ic[i].last_frame + age <= g.frames) {
+            eng_ic_drop(&s_ic[i]);
+            n_ib++;
+        }
+    }
+    if (out_tex) *out_tex = n_tex;
+    if (out_vb) *out_vb = n_vb;
+    if (out_ib) *out_ib = n_ib;
 }

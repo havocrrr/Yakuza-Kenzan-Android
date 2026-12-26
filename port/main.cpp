@@ -695,6 +695,7 @@ static volatile int s_and_in_crash = 0;
 static unsigned char s_and_main_altstack[65536];
 static unsigned char s_and_guest_altstack[65536];
 static char s_and_crash_buf[4096];
+static char s_and_crash_path[1024];
 
 static void and_install_altstack(unsigned char* buf, size_t sz)
 {
@@ -916,6 +917,19 @@ static void and_crash_handler(int sig, siginfo_t* si, void* uctx)
         off += (size_t)w;
     }
     fsync(2);
+    if (s_and_crash_path[0]) {
+        int cfd = open(s_and_crash_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (cfd >= 0) {
+            size_t coff = 0;
+            while (coff < pos) {
+                ssize_t w = write(cfd, s_and_crash_buf + coff, pos - coff);
+                if (w <= 0) break;
+                coff += (size_t)w;
+            }
+            fsync(cfd);
+            close(cfd);
+        }
+    }
     __android_log_print(ANDROID_LOG_FATAL, "KenzanRecomp", "%s", s_and_crash_buf);
 
     if (sig == SIGABRT) {
@@ -997,17 +1011,23 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
     set_default("PS3RECOMP_VK_PRESENT", "fifo");
     set_default("PS3RECOMP_AA", "off");
+    set_default("PS3RECOMP_UPSCALE", "bilinear");
+    set_default("PS3RECOMP_SHARPEN", "0");
     set_default("PS3RECOMP_WTRACK", "0");
     set_default("PS3RECOMP_VK_FIF", "1");
-    set_default("PS3RECOMP_VK_STAGE_MB", "32");
-    set_default("PS3RECOMP_VK_TEXSUB_MB", "256");
-    set_default("PS3RECOMP_ENG_TEXCACHE_MB", "256");
-    set_default("PS3RECOMP_ENG_TEXCACHE", "2048");
+    set_default("PS3RECOMP_VK_STAGE_MB", "16");
+    set_default("PS3RECOMP_VK_TEXSUB_MB", "128");
+    set_default("PS3RECOMP_ENG_TEXCACHE_MB", "128");
+    set_default("PS3RECOMP_ENG_TEXCACHE", "1024");
+    set_default("PS3RECOMP_VRAM_PRESSURE", "1");
+    set_default("PS3RECOMP_VRAM_BUDGET_MB", "512");
+    set_default("PS3RECOMP_VRAM_LOG", "30");
     set_default("PS3RECOMP_VK_PIPE_THREADS", "1");
 
     const char* logdir = getenv("KZ_ANDROID_LOG_DIR");
     if (logdir && logdir[0]) {
         mkdir(logdir, 0755);
+        snprintf(s_and_crash_path, sizeof s_and_crash_path, "%s/last_crash.txt", logdir);
         char outp[1024], errp[1024];
         snprintf(outp, sizeof outp, "%s/last_run_out.txt", logdir);
         snprintf(errp, sizeof errp, "%s/last_run_err.txt", logdir);

@@ -1264,7 +1264,11 @@ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     int prc = EINVAL;
+#ifdef __ANDROID__
+    if (pthread_attr_setstacksize(&attr, 16u << 20) == 0)
+#else
     if (pthread_attr_setstacksize(&attr, 256u << 20) == 0)
+#endif
         prc = pthread_create(&th, &attr, spu_async_thread, j);
     pthread_attr_destroy(&attr);
     /* A host that will not reserve that much still gets the thread, on the

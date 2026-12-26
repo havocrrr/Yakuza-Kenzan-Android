@@ -25,6 +25,8 @@ public class KenzanActivity extends SDLActivity {
 
     public static native void nativeToggleOverlayMenu();
 
+    public static native void nativeOnTrimMemory(int level);
+
     @Override
     protected String[] getLibraries() {
         return new String[] {
@@ -101,6 +103,26 @@ public class KenzanActivity extends SDLActivity {
         logSyncRunning = false;
         DriveLogSync.syncIfNeededAsync(getApplicationContext(), true, null);
         super.onDestroy();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            Log.w(TAG, "onTrimMemory level=" + level);
+            try {
+                nativeOnTrimMemory(level);
+            } catch (UnsatisfiedLinkError ignored) {}
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        Log.w(TAG, "onLowMemory");
+        try {
+            nativeOnTrimMemory(TRIM_MEMORY_RUNNING_CRITICAL);
+        } catch (UnsatisfiedLinkError ignored) {}
     }
 
     @Override
@@ -183,12 +205,17 @@ public class KenzanActivity extends SDLActivity {
         setEnv("PS3_OVERLAY_INI", new File(baseExt, "overlay.ini").getAbsolutePath());
         setEnv("PS3RECOMP_VK_PRESENT", "fifo");
         setEnv("PS3RECOMP_AA", "off");
+        setEnv("PS3RECOMP_UPSCALE", "bilinear");
+        setEnv("PS3RECOMP_SHARPEN", "0");
         setEnv("PS3RECOMP_WTRACK", "0");
         setEnv("PS3RECOMP_VK_FIF", "1");
-        setEnv("PS3RECOMP_VK_STAGE_MB", "32");
-        setEnv("PS3RECOMP_VK_TEXSUB_MB", "256");
-        setEnv("PS3RECOMP_ENG_TEXCACHE_MB", "256");
-        setEnv("PS3RECOMP_ENG_TEXCACHE", "2048");
+        setEnv("PS3RECOMP_VK_STAGE_MB", "16");
+        setEnv("PS3RECOMP_VK_TEXSUB_MB", "128");
+        setEnv("PS3RECOMP_ENG_TEXCACHE_MB", "128");
+        setEnv("PS3RECOMP_ENG_TEXCACHE", "1024");
+        setEnv("PS3RECOMP_VRAM_PRESSURE", "1");
+        setEnv("PS3RECOMP_VRAM_BUDGET_MB", "512");
+        setEnv("PS3RECOMP_VRAM_LOG", "30");
         setEnv("PS3RECOMP_VK_PIPE_THREADS", "1");
         setEnv("KZ_INI", new File(baseExt, "kenzan.ini").getAbsolutePath());
         setEnv("PS3_INPUT_MAP", new File(baseExt, "input.toml").getAbsolutePath());

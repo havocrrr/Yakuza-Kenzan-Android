@@ -96,6 +96,7 @@ int  rsx_vulkan_backend_guest_programs(void);
 /* (lowend) The GPU's own memory: this process's use and its budget in MB (1 =
  * the driver gave them, VK_EXT_memory_budget) and the card's size (vk_vram.inc). */
 int  rsx_vk_vram_now(unsigned* use_mb, unsigned* budget_mb, unsigned* card_mb);
+void rsx_vulkan_request_trim_memory(int level);
 
 #ifdef __cplusplus
 }

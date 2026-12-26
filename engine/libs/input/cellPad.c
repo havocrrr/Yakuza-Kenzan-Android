@@ -1139,6 +1139,16 @@ Java_com_kenzanrecomp_android_KenzanActivity_nativeToggleOverlayMenu(JNIEnv* env
     SDL_PushEvent(&ev);
 }
 
+extern void rsx_vulkan_request_trim_memory(int level) __attribute__((weak));
+
+JNIEXPORT void JNICALL
+Java_com_kenzanrecomp_android_KenzanActivity_nativeOnTrimMemory(JNIEnv* env, jclass clazz, jint level)
+{
+    (void)env; (void)clazz;
+    if (rsx_vulkan_request_trim_memory)
+        rsx_vulkan_request_trim_memory((int)level);
+}
+
 static void pad_android_merge_touch(void)
 {
     const uint32_t tbtns = __atomic_load_n(&g_and_touch_btns, __ATOMIC_ACQUIRE);

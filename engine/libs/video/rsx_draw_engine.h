@@ -542,6 +542,7 @@ void rsx_draw_engine_gpu_ssao_data(const void* consts, u32 bytes, u32 full_w, u3
 void rsx_draw_engine_present(void);
 /* A runner retiring a queued flip names the buffer explicitly. */
 void rsx_draw_engine_present_buffer(u32 buffer_id);
+void rsx_draw_engine_trim_memory(int aggressive, unsigned* out_tex, unsigned* out_vb, unsigned* out_ib);
 
 /* --- test hooks ---------------------------------------------------------- */
 

@@ -168,6 +168,10 @@ static u32 vk_vram_device_local_mb(void)
 {
     return s_vram.dl_heap >= 0 ? (u32)(s_vk.memprops.memoryHeaps[s_vram.dl_heap].size >> 20) : 0u;
 }
+static unsigned long long vk_vram_dl_mb(void)
+{
+    return s_vram.dl_heap >= 0 ? (unsigned long long)(s_vram.heap_bytes[s_vram.dl_heap] >> 20) : 0ull;
+}
 
 static void vk_vram_install(void)
 {
@@ -257,7 +261,11 @@ static void vk_vram_collect(vk_vram_parts* v)
  * driver's use, this budget). */
 #define VK_VRAM_HIGH 0.90
 #define VK_VRAM_LOW  0.70
+#ifdef __ANDROID__
+#define VK_VRAM_TEX_FLOOR (64ull << 20)
+#else
 #define VK_VRAM_TEX_FLOOR (256ull << 20)
+#endif
 static struct { volatile int on; long sim_mb; u64 last_ns; u64 limit; u32 steps; int read; } s_vpress;
 static int vk_vram_pressure_apply(const char* v)
 {
@@ -272,6 +280,10 @@ static void vk_vram_pressure(u64 now)
         ps3_setting_register("PS3RECOMP_VRAM_PRESSURE", vk_vram_pressure_apply);
         const char* b = getenv("PS3RECOMP_VRAM_BUDGET_MB");
         s_vpress.sim_mb = (b && *b) ? atol(b) : 0;
+#ifdef __ANDROID__
+        if (s_vpress.sim_mb <= 0 && !s_vram.budget_ok)
+            s_vpress.sim_mb = 512;
+#endif
         if (s_vpress.sim_mb > 0) fprintf(stderr, "[vram] PS3RECOMP_VRAM_BUDGET_MB=%ld: the budget reaction acts as if "
                                          "the budget were %ld MB\n", s_vpress.sim_mb, s_vpress.sim_mb);
     }
@@ -311,6 +323,7 @@ static void vk_vram_pressure(u64 now)
 /* Once a frame, at the present (the RSX thread). */
 static void vk_vram_frame(void)
 {
+    static u64 press_next_ns;
     if (__builtin_expect(s_vram.log_s < 0, 0)) {
         const char* e = getenv("PS3RECOMP_VRAM_LOG");
         s_vram.log_s = (e && *e) ? atol(e) : 0;
@@ -318,12 +331,17 @@ static void vk_vram_frame(void)
     }
     if (!s_vk.device) return;
     const u64 now = ps3_ft_now();
+    if (!press_next_ns) {
+        press_next_ns = now + 1000000000ull;
+    } else if (now >= press_next_ns) {
+        press_next_ns = now + 1000000000ull;
+        vk_vram_pressure(now);
+    }
+    if (!s_vram.log_s) return;
     if (now < s_vram.next_ns) return;
     const int first = s_vram.next_ns == 0;
-    s_vram.next_ns = now + (u64)(s_vram.log_s > 0 ? s_vram.log_s : 1) * 1000000000ull;
+    s_vram.next_ns = now + (u64)s_vram.log_s * 1000000000ull;
     if (first) return;                        /* the clock starts at the first present */
-    vk_vram_pressure(now);
-    if (!s_vram.log_s) return;
     vk_vram_parts v;
     vk_vram_collect(&v);
     unsigned n_tc = 0; unsigned long long tc_bytes = 0, nd = 0, ndb = 0;

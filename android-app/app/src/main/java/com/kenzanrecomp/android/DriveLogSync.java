@@ -168,7 +168,8 @@ public final class DriveLogSync {
         File logDir = getLogDir(ctx);
         File errFile = new File(logDir, "last_run_err.txt");
         File outFile = new File(logDir, "last_run_out.txt");
-        if (!errFile.isFile() && !outFile.isFile()) {
+        File crashFile = new File(logDir, "last_crash.txt");
+        if (!errFile.isFile() && !outFile.isFile() && !crashFile.isFile()) {
             return null;
         }
         File combined = new File(logDir, COMBINED_NAME);
@@ -187,6 +188,10 @@ public final class DriveLogSync {
             try (FileOutputStream fos = new FileOutputStream(combined, false)) {
                 fos.write(header.toString().getBytes(StandardCharsets.UTF_8));
                 appendExitHistory(fos, ctx);
+                if (crashFile.isFile()) {
+                    appendFileSection(fos, "=== last_crash.txt ===", crashFile);
+                    fos.write('\n');
+                }
                 appendFileSection(fos, "=== last_run_err.txt ===", errFile);
                 fos.write('\n');
                 appendFileSection(fos, "=== last_run_out.txt ===", outFile);

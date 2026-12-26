@@ -89,6 +89,9 @@
 #include <unistd.h>         /* getpid */
 #include <pthread.h>        /* the background pipeline-cache save */
 #include <sched.h>
+#ifdef __ANDROID__
+#include <malloc.h>
+#endif
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -607,7 +610,11 @@ static VkImageAspectFlags s_vk_ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
  * per-batch linear arenas, and each draw gets its own descriptor set from a
  * pool reset at every flush, so nothing a pending draw uses is overwritten.
  * PS3RECOMP_VK_BATCH=0 restores the synchronous path (A/B). */
+#ifdef __ANDROID__
+#define VK_BATCH_SETS 4096u
+#else
 #define VK_BATCH_SETS 16384u   /* per-draw sets a frame can hold before a mid-frame flush: the Empire City wide shots draw 5-8k (4096 cost a submit-and-wait each such frame) */
+#endif
 #define VK_BATCH_DEAD_FB 256u
 /* (perf) Released images waiting for their batch: 256 -> 1024. Past the limit
  * every further release flushed the batch and waited for the GPU, and a frame
@@ -739,6 +746,7 @@ static void vk_batch_flush_at(int line);
 static void vk_vram_install(void);
 static void vk_vram_pick_heap(void);
 static void vk_vram_frame(void);
+static unsigned long long vk_vram_dl_mb(void);
 #define VK_CHECK(call, what)                                               \
     do { VkResult r_ = (call);                                             \
          if (r_ != VK_SUCCESS) {                                           \
@@ -929,7 +937,11 @@ static int vk_find_memory_type(u32 type_bits, VkMemoryPropertyFlags want, u32* o
  * here, and a request with the same format, size, levels, usage and aspect
  * takes it back; contents are undefined, as a fresh image's are (every first
  * use transitions from UNDEFINED, which any layout satisfies). Oldest out. */
+#ifdef __ANDROID__
+#define VK_IMG_POOL 6u
+#else
 #define VK_IMG_POOL 24u
+#endif
 static unsigned long long s_alloc_n;           /* vkAllocateMemory calls for images (hitch attribution) */
 static vk_image s_imgpool[VK_IMG_POOL];
 static u32 s_imgpool_n;
@@ -1475,7 +1487,7 @@ static VkDeviceSize vk_stage_floor(void)
     if (!v) {
         const char* e = getenv("PS3RECOMP_VK_STAGE_MB");
 #ifdef __ANDROID__
-        int mb = (e && *e) ? atoi(e) : 32;
+        int mb = (e && *e) ? atoi(e) : 16;
 #else
         int mb = (e && *e) ? atoi(e) : 128;
 #endif
@@ -1501,7 +1513,7 @@ static int64_t vk_batch_stage(VkDeviceSize bytes)
         const int was_recording = s_batch.recording;   /* a full arena mid-batch, not a first use */
         vk_batch_flush();
 #ifdef __ANDROID__
-        const VkDeviceSize stage_cap = 128ull << 20;
+        const VkDeviceSize stage_cap = 48ull << 20;
 #else
         const VkDeviceSize stage_cap = 1024ull << 20;
 #endif
@@ -1527,8 +1539,8 @@ static int64_t vk_batch_gstage(VkDeviceSize bytes)
         vk_batch_flush();
         const VkDeviceSize old = s_batch.garena.buf ? s_batch.garena.size : 0;
 #ifdef __ANDROID__
-        const VkDeviceSize gstage_cap = 128ull << 20;
-        const VkDeviceSize gstage_floor = 16u << 20;
+        const VkDeviceSize gstage_cap = 32ull << 20;
+        const VkDeviceSize gstage_floor = 8u << 20;
 #else
         const VkDeviceSize gstage_cap = 512ull << 20;
         const VkDeviceSize gstage_floor = 64u << 20;
@@ -4363,7 +4375,11 @@ static int vk_create_swapchain(void)
     }
     if (!ext.width || !ext.height) return VK_SC_NO_AREA;   /* minimized: see s_sc_minimized */
 
+#ifdef __ANDROID__
+    u32 count = caps.minImageCount;
+#else
     u32 count = caps.minImageCount + 1;
+#endif
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
 
     static const VkCompositeAlphaFlagBitsKHR alphas[] = {
@@ -4924,11 +4940,40 @@ static void vk_present_async(void)
 /* The present records through postfx's and the overlay's own entry points (and
  * RenderDoc brackets it): with threaded recording, drain the worker and record
  * directly until it is done. */
+static volatile int s_vk_trim_level = 0;
+void rsx_vulkan_request_trim_memory(int level)
+{
+    if (level <= 0) level = 10;
+    int cur = __atomic_load_n(&s_vk_trim_level, __ATOMIC_RELAXED);
+    while (level > cur &&
+           !__atomic_compare_exchange_n(&s_vk_trim_level, &cur, level, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    }
+}
+static void vk_trim_memory_check(void)
+{
+    const int lvl = __atomic_exchange_n(&s_vk_trim_level, 0, __ATOMIC_ACQ_REL);
+    if (!lvl || !s_vk.device) return;
+    vk_tq_sync();
+    vk_batch_flush();
+    vk_fif_wait_other();
+    unsigned dt = 0, dv = 0, di = 0;
+    rsx_draw_engine_trim_memory(lvl >= 15, &dt, &dv, &di);
+    vk_batch_flush();
+    const u32 np = s_imgpool_n;
+    for (u32 k = 0; k < s_imgpool_n; k++) vk_destroy_image_real(&s_imgpool[k]);
+    s_imgpool_n = 0;
+#if defined(__ANDROID__) && defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#endif
+    fprintf(stderr, "[kzmem] trim(level=%d): freed %u pooled images, dropped %u tex / %u vb / %u ib; GPU heap %llu MB\n",
+            lvl, np, dt, dv, di, vk_vram_dl_mb());
+}
 static void vk_mg_frame(void);   /* PS3RECOMP_VK_MERGE_STATS */
 static void vk_present_window(void)
 {
     vk_mg_frame();
     vk_vram_frame();                            /* (lowend) PS3RECOMP_VRAM_LOG */
+    vk_trim_memory_check();
 #ifndef VK_TQ_NO_ASYNC_PRESENT
     if (vk_present_async_ok()) { vk_present_async(); return; }
 #endif
@@ -5169,7 +5214,11 @@ static void vk_cb_present(void* ud, u32 buffer_id)
  * Pipelines, draws and textures are the next stages; until then
  * pipeline_create reports 0, which the engine caches as "cannot build".
  * -------------------------------------------------------------------------*/
+#ifdef __ANDROID__
+#define VK_ENG_MAX_OBJ 4096
+#else
 #define VK_ENG_MAX_OBJ 8192          /* the engine's texture cache is up to 4096, plus targets and views */
+#endif
 
 enum { VK_ENG_FREE = 0, VK_ENG_COLOR, VK_ENG_DEPTH, VK_ENG_TEXTURE, VK_ENG_VIEW };
 
@@ -6310,7 +6359,7 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
  * texture its own allocation, the old way. The idea is from
  * ThiagoFraga761/infamous2-pc's PS3RECOMP_VK_TEXSUB_MB (MIT); own code. */
 #ifdef __ANDROID__
-#define VK_TS_BLOCK      (4ull << 20)
+#define VK_TS_BLOCK      (2ull << 20)
 #else
 #define VK_TS_BLOCK      (16ull << 20)
 #endif
@@ -6335,7 +6384,7 @@ static u32 vk_ts_alloc(const VkMemoryRequirements* req, u32 type, VkDeviceMemory
     if (__builtin_expect(s_ts.cap_mb < 0, 0)) {
         const char* e = getenv("PS3RECOMP_VK_TEXSUB_MB");
 #ifdef __ANDROID__
-        s_ts.cap_mb = (e && *e) ? atol(e) : 256;
+        s_ts.cap_mb = (e && *e) ? atol(e) : 128;
 #else
         s_ts.cap_mb = (e && *e) ? atol(e) : 1024;
 #endif
@@ -6363,7 +6412,7 @@ static u32 vk_ts_alloc(const VkMemoryRequirements* req, u32 type, VkDeviceMemory
             VkDeviceMemory m = VK_NULL_HANDLE;
             s_alloc_n++;
             if (pvkAllocateMemory(s_vk.device, &mai, NULL, &m) != VK_SUCCESS) {
-                static int said; if (!said++) VK_LOG("texture memory blocks: a 16 MB block was refused; textures allocate on their own\n");
+                static int said; if (!said++) VK_LOG("texture memory blocks: a %llu MB block was refused; textures allocate on their own\n", (unsigned long long)(VK_TS_BLOCK >> 20));
                 s_ts.cap_mb = 0;
                 return 0;
             }
@@ -6747,7 +6796,11 @@ static u32 vk_eng_depth_snapshot(void* user, u32 depth, u32 w, u32 h)
  * pipeline in play, and inFAMOUS 2 has used 512 by the time its first level
  * loads -- at 512 every later pipeline failed silently and the level's
  * draws were dropped ("pipeline"), leaving a black world. */
+#ifdef __ANDROID__
+#define VK_ENG_MAX_PIPE   8192
+#else
 #define VK_ENG_MAX_PIPE   32768   /* (rsx5) was 8192, as the engine's table */
+#endif
 #define VK_ENG_TOPOLOGIES 5
 #define VK_ENG_FB_CACHE   256   /* (rsx5) was 64: when full every framebuffer is dropped (the open pass ends) */
 
@@ -8265,9 +8318,9 @@ static int vk_batch_reserve(VkDeviceSize vb, VkDeviceSize ib, VkDeviceSize ub,
         if (ov_u) rsx_lim_event(RSX_LIM_VK_ARENA_U, 0, "uniform arena full mid-frame: wait, then it grows");
         vk_batch_flush();                       /* idle from here: arenas may grow */
 #ifdef __ANDROID__
-        const VkDeviceSize v_cap = 128ull << 20, v_flr = 8u << 20;
-        const VkDeviceSize i_cap = 64ull << 20,  i_flr = 4u << 20;
-        const VkDeviceSize u_cap = 128ull << 20, u_flr = 16u << 20;
+        const VkDeviceSize v_cap = 32ull << 20, v_flr = 8u << 20;
+        const VkDeviceSize i_cap = 16ull << 20, i_flr = 4u << 20;
+        const VkDeviceSize u_cap = 32ull << 20, u_flr = 8u << 20;
 #else
         const VkDeviceSize v_cap = 512ull << 20, v_flr = 32u << 20;
         const VkDeviceSize i_cap = 256ull << 20, i_flr = 8u << 20;
@@ -8327,10 +8380,17 @@ static VkDescriptorSet vk_batch_alloc_set(void)
  * the next entry of its class. The GPU reads them where it read the per-frame
  * arena before -- host memory. A released handle stays valid for the draws
  * already recorded: it is freed with the batch's dead objects. */
+#ifdef __ANDROID__
+#define VK_VB_CHUNK   (8ull << 20)
+#define VK_VB_CHUNKS  12u                    /* 96 MB ceiling (engine budgets 48 MB VC + 16 MB IC) */
+#define VK_VB_HANDLES (1u << 15)
+#define VK_VB_CLASSES 61u                    /* 256 B .. 8 MB */
+#else
 #define VK_VB_CHUNK   (64ull << 20)
 #define VK_VB_CHUNKS  32u                    /* 2 GB ceiling (the engine budgets 512 MB) */
 #define VK_VB_HANDLES (1u << 17)
 #define VK_VB_CLASSES 73u                    /* 256 B .. 64 MB */
+#endif
 typedef struct { u32 chunk, off, cls, live; } vk_vb_ent;
 static struct {
     vk_buffer    chunk[VK_VB_CHUNKS];

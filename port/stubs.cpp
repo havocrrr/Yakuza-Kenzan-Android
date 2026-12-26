@@ -639,17 +639,27 @@ static void* kz_android_watchdog_thread(void*)
             same_secs += 2;
         }
         if (elapsed % 30 == 0) {
-            char rss[32] = "?", vsz[32] = "?", thr[16] = "?";
+            char rss[32] = "?", hwm[32] = "?", swp[32] = "?", vsz[32] = "?", thr[16] = "?", avail[32] = "?";
             if (FILE* sf = fopen("/proc/self/status", "r")) {
                 char line[160];
                 while (fgets(line, sizeof line, sf)) {
                     if (!strncmp(line, "VmRSS:", 6)) sscanf(line + 6, "%31s", rss);
+                    else if (!strncmp(line, "VmHWM:", 6)) sscanf(line + 6, "%31s", hwm);
+                    else if (!strncmp(line, "VmSwap:", 7)) sscanf(line + 7, "%31s", swp);
                     else if (!strncmp(line, "VmSize:", 7)) sscanf(line + 7, "%31s", vsz);
                     else if (!strncmp(line, "Threads:", 8)) sscanf(line + 8, "%15s", thr);
                 }
                 fclose(sf);
             }
-            fprintf(stderr, "[kzmem] %u s VmRSS=%skB VmSize=%skB Threads=%s\n", elapsed, rss, vsz, thr);
+            if (FILE* mf = fopen("/proc/meminfo", "r")) {
+                char line[160];
+                while (fgets(line, sizeof line, mf)) {
+                    if (!strncmp(line, "MemAvailable:", 13)) { sscanf(line + 13, "%31s", avail); break; }
+                }
+                fclose(mf);
+            }
+            fprintf(stderr, "[kzmem] %u s VmRSS=%skB VmHWM=%skB VmSwap=%skB VmSize=%skB Threads=%s MemAvail=%skB\n",
+                    elapsed, rss, hwm, swp, vsz, thr, avail);
         }
         if (dumps < 8 && !snap_done && elapsed == 24) {
             snap_done = 1;
