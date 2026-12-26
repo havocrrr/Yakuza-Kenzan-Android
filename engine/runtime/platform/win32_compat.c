@@ -457,13 +457,13 @@ static void apply_priority(pthread_t pt, DWORD tid, int level, int is_self)
 
 static void apply_affinity(pthread_t pt, DWORD_PTR mask)
 {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     cpu_set_t set; CPU_ZERO(&set);
     for (unsigned i = 0; i < 8 * sizeof mask && i < CPU_SETSIZE; i++)
         if (mask & ((DWORD_PTR)1 << i)) CPU_SET(i, &set);
     pthread_setaffinity_np(pt, sizeof set, &set);
 #else
-    /* Apple Silicon has no thread affinity; QoS (above) is the lever there. */
+    /* Apple Silicon / Android: let the OS scheduler place threads. */
     (void)pt; (void)mask;
 #endif
 }

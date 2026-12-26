@@ -1864,7 +1864,7 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
     fprintf(stderr, "[null-read] guest read%d from 0x%08X (NULL+0x%X) by guest-fn=0x%08X%s" "\n",
             width * 8, a, a, ppu_prof_resolve_host(ra),
             s_n == 16 ? "  [further NULL reads not reported]" : "");
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
     /* PS3_NULL_READ_BT=1: also print the host stack -- on POSIX that is the guest call
      * chain, since lifted functions are named func_<addr>. */
     { static std::atomic<int> s_bt = -1; if (s_bt < 0) s_bt = getenv("PS3_NULL_READ_BT") ? 1 : 0;
@@ -3790,9 +3790,11 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                 for(int i=0;i<fr;i++) p+=snprintf(ln+p,sizeof(ln)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
                 fprintf(stderr,"%s\n",ln); } }
 #else
+#ifndef __ANDROID__
             if (getenv("PPU_VCALL_BT")) { static int _b = 0; if (PS3_LOG_FIRST(_b, 2)) {
                 void* bt[24]; const int fr = backtrace(bt, 24);
                 backtrace_symbols_fd(bt, fr, 2); } }
+#endif
 #endif
             ctx->gpr[3] = 0;
             return;
@@ -4279,7 +4281,7 @@ extern "C" void lv2_syscall_body(ppu_context* ctx)
 #ifdef _WIN32
                 { unsigned short n = RtlCaptureStackBackTrace(0, 32, fr, 0);
                   for (unsigned short i = 0; i < n; i++) fprintf(stderr, "  #%u %p\n", (unsigned)i, fr[i]); }
-#else
+#elif !defined(__ANDROID__)
                 { int n = backtrace(fr, 32); backtrace_symbols_fd(fr, n, 2); }
 #endif
                     ppu_dump_guest_stack(ctx, "tty");

@@ -108,23 +108,40 @@ set(PS3RECOMP_SCAFFOLD
 # module registrations and the lifted firmware modules -- the user's own, never redistributed --
 # are the game module's: tools/build_module.py.)
 
-add_executable(${PROJECT_NAME}
-    main.cpp
-    stubs.cpp
-    kenzan_game.cpp
-    ${PS3RECOMP_SCAFFOLD}
-    ${HLE_NID_TABLE}
-    "${ENGINE_PPU_HEADER}"
-)
+if(ANDROID)
+    add_library(main SHARED
+        main.cpp
+        stubs.cpp
+        kenzan_game.cpp
+        ${PS3RECOMP_SCAFFOLD}
+        ${HLE_NID_TABLE}
+        "${ENGINE_PPU_HEADER}"
+    )
+    set(PORT_TARGET main)
+else()
+    add_executable(${PROJECT_NAME}
+        main.cpp
+        stubs.cpp
+        kenzan_game.cpp
+        ${PS3RECOMP_SCAFFOLD}
+        ${HLE_NID_TABLE}
+        "${ENGINE_PPU_HEADER}"
+    )
+    set(PORT_TARGET ${PROJECT_NAME})
+endif()
 # Every engine TU reaches the game module's shared state through ps3_mv_* (the runtime library's
 # own CMakeLists does the same for its TUs).
 if(MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE "/FI${PS3RECOMP_DIR}/runtime/module/ps3_module_vars.h")
+    target_compile_options(${PORT_TARGET} PRIVATE "/FI${PS3RECOMP_DIR}/runtime/module/ps3_module_vars.h")
 else()
-    target_compile_options(${PROJECT_NAME} PRIVATE -include "${PS3RECOMP_DIR}/runtime/module/ps3_module_vars.h")
-    # Linux: the game module (a .so) binds the engine functions it calls against the exe
-    target_link_options(${PROJECT_NAME} PRIVATE -rdynamic)
-    target_link_libraries(${PROJECT_NAME} PRIVATE ${CMAKE_DL_LIBS})
+    target_compile_options(${PORT_TARGET} PRIVATE -include "${PS3RECOMP_DIR}/runtime/module/ps3_module_vars.h")
+    # Linux/Android: the game module (a .so) binds the engine functions it calls against the exe / libmain.so
+    if(ANDROID)
+        target_link_options(${PORT_TARGET} PRIVATE -Wl,--export-dynamic)
+    else()
+        target_link_options(${PORT_TARGET} PRIVATE -rdynamic)
+    endif()
+    target_link_libraries(${PORT_TARGET} PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
 # app.manifest: DPI awareness, so a scaled screen gets the game at full resolution
@@ -200,7 +217,7 @@ if(APPLE)
         VERBATIM)
 endif()
 
-target_include_directories(${PROJECT_NAME} PRIVATE
+target_include_directories(${PORT_TARGET} PRIVATE
     "${ENGINE_PPU_HEADER_DIR}"                 # the engine's ppu_recomp.h (no lifted prototypes)
     "${PS3RECOMP_DIR}/runtime/module"
     "${PS3RECOMP_DIR}/include"
@@ -214,13 +231,13 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
 )
 
-target_link_libraries(${PROJECT_NAME} PRIVATE
+target_link_libraries(${PORT_TARGET} PRIVATE
     ps3recomp_runtime
 )
 
 # The runtime is C++, and on Apple also Objective-C. Letting CMake infer the
 # link language from the generated C would leave the C++ standard library out.
-set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
+set_target_properties(${PORT_TARGET} PROPERTIES LINKER_LANGUAGE CXX)
 
 # Windows system import libraries. dbghelp symbolizes crash-handler addresses
 # against the PDB, user32 and gdi32 are what the backend's window and its GDI
@@ -228,7 +245,7 @@ set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
 # anything a POSIX linker can find; the D3D12 backend's own imports come in
 # through the #pragma comment(lib) in libs/video/rsx_d3d12_backend.c.
 if(WIN32)
-    target_link_libraries(${PROJECT_NAME} PRIVATE
+    target_link_libraries(${PORT_TARGET} PRIVATE
         dbghelp
         user32
         gdi32
@@ -240,7 +257,7 @@ endif()
 # Compiler-specific flags
 # ---------------------------------------------------------------------------
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(${PROJECT_NAME} PRIVATE
+    target_compile_options(${PORT_TARGET} PRIVATE
         -Wall -Wextra -Wno-unused-parameter
         -fno-strict-aliasing
         # The lift spells PPC arithmetic as signed C arithmetic, which must wrap;
@@ -248,7 +265,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         -fwrapv
     )
 elseif(MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE
+    target_compile_options(${PORT_TARGET} PRIVATE
         /W3 /wd4100 /wd4244 /wd4267
         /Zc:__cplusplus         # report correct __cplusplus value
         # ppu_recomp.h defines PPU_FENCE, the lowering of the guest's
@@ -258,7 +275,7 @@ elseif(MSVC)
         # build already carries the same flag for the same reason.
         /experimental:c11atomics
     )
-    target_compile_definitions(${PROJECT_NAME} PRIVATE
+    target_compile_definitions(${PORT_TARGET} PRIVATE
         _CRT_SECURE_NO_WARNINGS
     )
 endif()
@@ -269,10 +286,10 @@ endif()
 # ---------------------------------------------------------------------------
 # Install
 # ---------------------------------------------------------------------------
-install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION bin BUNDLE DESTINATION .)
+install(TARGETS ${PORT_TARGET} RUNTIME DESTINATION bin BUNDLE DESTINATION .)
 
 # The title's cheats (cheats.cpp beside this file: title knowledge, kept out of git; the
 # in-game menu's Cheats page). Built only when the tree has it.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cheats.cpp")
-    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cheats.cpp")
+    target_sources(${PORT_TARGET} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cheats.cpp")
 endif()

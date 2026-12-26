@@ -758,7 +758,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
             /* SPU_COH_LOG=1: name each context as it joins the reserving set,
              * with the host call chain that reserved, so an entry that outlives
              * its context can be traced to the path that skipped unregister. */
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
             { static _Atomic int s_l = -1; if (s_l < 0) s_l = getenv("SPU_COH_LOG") ? 1 : 0;
               if (s_l) {
                   void* bt[8]; int n = backtrace(bt, 8);

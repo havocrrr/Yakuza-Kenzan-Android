@@ -24,6 +24,13 @@
  * header and the entries the job could read), ITEMS (a box with more than 64 items: the job's list would run
  * into its own gather buffer), ALIGN (an item EA not 16-aligned: the gather would place it elsewhere), LOG (more
  * writes than the model keeps). */
+#if !defined(__x86_64__) && !defined(_M_X64)
+#include "../wws_njob.h"
+static int run209_stub(wws_njob* nj) { (void)nj; return 0; }
+static int verify209_stub(wws_njob* nj, const uint8_t* ls, const uint32_t buf_ls[WWS_NJOB_SETS]) { (void)nj; (void)ls; (void)buf_ls; return 0; }
+static const char* const s_reasons_stub[] = { NULL };
+const wws_nmod wws_nmod_209 = { 209, "LOD crossfade states", run209_stub, verify209_stub, s_reasons_stub, 1u << 1 };
+#else
 #include "cull_core.h"
 #include <stdio.h>
 
@@ -315,4 +322,5 @@ const wws_nmod wws_nmod_209 = { 209, "LOD crossfade states", run209, verify209, 
 
 #if defined(__clang__)
 #pragma clang attribute pop
+#endif
 #endif

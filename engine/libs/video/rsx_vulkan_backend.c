@@ -3899,6 +3899,15 @@ static void vk_window_open_locked(const char* title)
      * swapchain follows (vk_swapchain_lost on out-of-date), the picture is fitted by its own shape. */
     Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
     const int cap_full = vk_env_on("PS3RECOMP_VK_FULLSCREEN") && vk_env_on("PS3RECOMP_VK_CAPTURE_FRIENDLY");
+#ifdef __ANDROID__
+    flags = SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN;
+    int win_w = (int)s_vk.width, win_h = (int)s_vk.height;
+    { SDL_DisplayMode dm;
+      if (SDL_GetCurrentDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+          win_w = dm.w; win_h = dm.h;
+      } }
+    (void)cap_full;
+#else
     if (vk_env_on("PS3RECOMP_VK_FULLSCREEN") && !cap_full) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
     /* [wide] PS3RECOMP_VK_WINDOW_SIZE=<w>x<h>: the window's size (unset: the
      * guest's, as before); with a wide picture and no size, the picture's
@@ -3920,6 +3929,7 @@ static void vk_window_open_locked(const char* title)
               win_w = dm.w * 9 / 10;
           }
       } }
+#endif
     s_vk.window = SDL_CreateWindow(title && title[0] ? title : "ps3recomp",
                                    SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                    win_w, win_h, flags);
@@ -3931,7 +3941,9 @@ static void vk_window_open_locked(const char* title)
         return;
     }
     s_cap_win_w = win_w; s_cap_win_h = win_h;
+#ifndef __ANDROID__
     if (cap_full) vk_window_borderless(1);   /* PS3RECOMP_VK_CAPTURE_FRIENDLY: see vk_window_borderless */
+#endif
 #ifdef _WIN32
     /* Keep the display and the PC awake while the game runs, as the D3D12 and
      * null backends do. SDL's screen-saver suspend alone did not: on 2026-11-09

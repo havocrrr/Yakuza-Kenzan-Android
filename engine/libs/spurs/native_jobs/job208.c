@@ -16,6 +16,13 @@
  * set 3 = the gather buffer the three per-entry GETs fill (+0 boxes and items, +0x4000 box records, +0x8000 the
  * transform), item scratch after it; set 2 = the output (local store only). A read the job makes past what its
  * own GET of that block brought in sees stale local store on the SPU: CF_RANGE (declined). */
+#if !defined(__x86_64__) && !defined(_M_X64)
+#include "../wws_njob.h"
+static int run208_stub(wws_njob* nj) { (void)nj; return 0; }
+static int verify208_stub(wws_njob* nj, const uint8_t* ls, const uint32_t buf_ls[WWS_NJOB_SETS]) { (void)nj; (void)ls; (void)buf_ls; return 0; }
+static const char* const s_reasons_stub[] = { NULL };
+const wws_nmod wws_nmod_208 = { 208, "flat instance culler", run208_stub, verify208_stub, s_reasons_stub, 1u << 1 };
+#else
 #include "cull_core.h"
 #include <stdio.h>
 
@@ -205,4 +212,5 @@ const wws_nmod wws_nmod_208 = { 208, "flat instance culler", run208, verify208, 
 
 #if defined(__clang__)
 #pragma clang attribute pop
+#endif
 #endif

@@ -152,7 +152,11 @@ static struct {
     u64 vx[DLP_N][3], ts[DLP_N][2], pk[DLP_N][3];
 } s_dlc;
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 static inline u64 dl_tsc(void) { return __builtin_ia32_rdtsc(); }
+#else
+static inline u64 dl_tsc(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec; }
+#endif
 static void fd_report(void);              /* (fastdraw) rsx_draw_fast.inc */
 #define DL_MARK(k) do { if (__builtin_expect(s_dl_cost != 0, 0)) { const u64 _t = dl_tsc(); \
     s_dlc.st[s_dl_path][k] += _t - s_dl_mt; s_dl_mt = _t; } } while (0)

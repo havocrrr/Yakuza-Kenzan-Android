@@ -22,6 +22,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#elif defined(__ANDROID__)
+#include <pthread.h>
 #else
 #include <ucontext.h>
 
@@ -58,6 +60,11 @@ typedef struct FiberSlot {
     u32        priority;
 #ifdef _WIN32
     LPVOID     native_fiber;
+#elif defined(__ANDROID__)
+    pthread_t  thread;
+    int        started;
+    int        destroy;
+    pthread_cond_t cond;
 #else
     ucontext_t context;
     u8*        stack;
@@ -70,6 +77,10 @@ static s32 s_current_fiber = -1; /* index into s_fibers, or -1 for scheduler */
 
 #ifdef _WIN32
 static LPVOID s_scheduler_fiber = NULL;
+#elif defined(__ANDROID__)
+static pthread_mutex_t s_fiber_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_sched_cond = PTHREAD_COND_INITIALIZER;
+static s32 s_active_token = -1; /* -1 = scheduler, 0..N-1 = fiber idx */
 #else
 static ucontext_t s_scheduler_context;
 #endif
@@ -90,6 +101,31 @@ static void CALLBACK fiber_trampoline(LPVOID param)
     /* Return to scheduler when fiber function returns */
     s_current_fiber = -1;
     SwitchToFiber(s_scheduler_fiber);
+}
+#elif defined(__ANDROID__)
+static void* fiber_thread_entry(void* param)
+{
+    s32 idx = (s32)(intptr_t)param;
+    FiberSlot* f = &s_fibers[idx];
+    pthread_mutex_lock(&s_fiber_mu);
+    while (s_active_token != idx && !f->destroy)
+        pthread_cond_wait(&f->cond, &s_fiber_mu);
+    if (f->destroy) {
+        pthread_mutex_unlock(&s_fiber_mu);
+        return NULL;
+    }
+    f->state = CELL_FIBER_STATE_RUNNING;
+    pthread_mutex_unlock(&s_fiber_mu);
+
+    f->entry(f->arg);
+
+    pthread_mutex_lock(&s_fiber_mu);
+    f->state = CELL_FIBER_STATE_TERMINATED;
+    s_current_fiber = -1;
+    s_active_token = -1;
+    pthread_cond_signal(&s_sched_cond);
+    pthread_mutex_unlock(&s_fiber_mu);
+    return NULL;
 }
 #else
 static void fiber_trampoline(int idx_lo, int idx_hi)
@@ -125,6 +161,8 @@ s32 cellFiberPpuInitialize(void)
         /* Already a fiber (e.g., re-init) */
         s_scheduler_fiber = GetCurrentFiber();
     }
+#elif defined(__ANDROID__)
+    s_active_token = -1;
 #else
     getcontext(&s_scheduler_context);
 #endif
@@ -145,6 +183,15 @@ s32 cellFiberPpuFinalize(void)
 #ifdef _WIN32
             if (s_fibers[i].native_fiber)
                 DeleteFiber(s_fibers[i].native_fiber);
+#elif defined(__ANDROID__)
+            if (s_fibers[i].started) {
+                pthread_mutex_lock(&s_fiber_mu);
+                s_fibers[i].destroy = 1;
+                pthread_cond_signal(&s_fibers[i].cond);
+                pthread_mutex_unlock(&s_fiber_mu);
+                pthread_join(s_fibers[i].thread, NULL);
+                pthread_cond_destroy(&s_fibers[i].cond);
+            }
 #else
             free(s_fibers[i].stack);
 #endif
@@ -215,6 +262,20 @@ s32 cellFiberPpuCreateFiber(CellFiber* fiber, CellFiberEntry entry,
         f->in_use = 0;
         return (s32)CELL_FIBER_ERROR_NOMEM;
     }
+#elif defined(__ANDROID__)
+    pthread_cond_init(&f->cond, NULL);
+    pthread_attr_t pattr;
+    pthread_attr_init(&pattr);
+    size_t st = f->stack_size < 65536 ? 65536 : (size_t)f->stack_size;
+    pthread_attr_setstacksize(&pattr, st);
+    int prc = pthread_create(&f->thread, &pattr, fiber_thread_entry, (void*)(intptr_t)idx);
+    pthread_attr_destroy(&pattr);
+    if (prc != 0) {
+        pthread_cond_destroy(&f->cond);
+        f->in_use = 0;
+        return (s32)CELL_FIBER_ERROR_NOMEM;
+    }
+    f->started = 1;
 #else
     f->stack = (u8*)malloc(f->stack_size);
     if (!f->stack) {
@@ -250,6 +311,16 @@ s32 cellFiberPpuDeleteFiber(CellFiber fiber)
 #ifdef _WIN32
     if (s_fibers[idx].native_fiber)
         DeleteFiber(s_fibers[idx].native_fiber);
+#elif defined(__ANDROID__)
+    if (s_fibers[idx].started) {
+        pthread_mutex_lock(&s_fiber_mu);
+        s_fibers[idx].destroy = 1;
+        pthread_cond_signal(&s_fibers[idx].cond);
+        pthread_mutex_unlock(&s_fiber_mu);
+        pthread_join(s_fibers[idx].thread, NULL);
+        pthread_cond_destroy(&s_fibers[idx].cond);
+        s_fibers[idx].started = 0;
+    }
 #else
     free(s_fibers[idx].stack);
 #endif
@@ -284,6 +355,20 @@ s32 cellFiberPpuSwitchFiber(CellFiber fiber)
 
 #ifdef _WIN32
     SwitchToFiber(s_fibers[idx].native_fiber);
+#elif defined(__ANDROID__)
+    if (prev != (s32)idx) {
+        pthread_mutex_lock(&s_fiber_mu);
+        s_active_token = (s32)idx;
+        pthread_cond_signal(&s_fibers[idx].cond);
+        if (prev >= 0) {
+            while (s_active_token != prev && !s_fibers[prev].destroy)
+                pthread_cond_wait(&s_fibers[prev].cond, &s_fiber_mu);
+        } else {
+            while (s_active_token != -1)
+                pthread_cond_wait(&s_sched_cond, &s_fiber_mu);
+        }
+        pthread_mutex_unlock(&s_fiber_mu);
+    }
 #else
     /* SwitchToFiber saves the running fiber's state into the running fiber,
      * whichever one that is; swapcontext has to be told. A switch issued from
@@ -317,6 +402,13 @@ s32 cellFiberPpuYieldFiber(void)
 
 #ifdef _WIN32
     SwitchToFiber(s_scheduler_fiber);
+#elif defined(__ANDROID__)
+    pthread_mutex_lock(&s_fiber_mu);
+    s_active_token = -1;
+    pthread_cond_signal(&s_sched_cond);
+    while (s_active_token != prev && !s_fibers[prev].destroy)
+        pthread_cond_wait(&s_fibers[prev].cond, &s_fiber_mu);
+    pthread_mutex_unlock(&s_fiber_mu);
 #else
     swapcontext(&s_fibers[prev].context, &s_scheduler_context);
 #endif
@@ -335,6 +427,12 @@ s32 cellFiberPpuExitFiber(void)
 
 #ifdef _WIN32
     SwitchToFiber(s_scheduler_fiber);
+#elif defined(__ANDROID__)
+    pthread_mutex_lock(&s_fiber_mu);
+    s_active_token = -1;
+    pthread_cond_signal(&s_sched_cond);
+    pthread_mutex_unlock(&s_fiber_mu);
+    pthread_exit(NULL);
 #else
     setcontext(&s_scheduler_context);
 #endif
@@ -391,6 +489,13 @@ s32 cellFiberPpuSleep(void)
 
 #ifdef _WIN32
     SwitchToFiber(s_scheduler_fiber);
+#elif defined(__ANDROID__)
+    pthread_mutex_lock(&s_fiber_mu);
+    s_active_token = -1;
+    pthread_cond_signal(&s_sched_cond);
+    while (s_active_token != prev && !s_fibers[prev].destroy)
+        pthread_cond_wait(&s_fibers[prev].cond, &s_fiber_mu);
+    pthread_mutex_unlock(&s_fiber_mu);
 #else
     swapcontext(&s_fibers[prev].context, &s_scheduler_context);
 #endif

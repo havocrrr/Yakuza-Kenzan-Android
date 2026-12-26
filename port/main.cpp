@@ -673,12 +673,79 @@ extern "C" void infamous2_gpu_light_install(void);   /* gpu_light.c */
 extern "C" void infamous2_gpu_ssao_install(void);    /* gpu_ssao.c */
 extern "C" void infamous2_edge_watch_install(void);  /* edge_watch.c (PS3_EDGE_WATCH) */
 
+#ifdef __ANDROID__
+#include <SDL2/SDL_main.h>
+#include <android/log.h>
+#include <sys/stat.h>
+
+static void android_setup_env_and_logs(int* argc, char*** argv)
+{
+    auto set_default = [](const char* k, const char* v) {
+        if (!getenv(k) || !getenv(k)[0]) setenv(k, v, 1);
+    };
+    set_default("KZ_FPS", "30");
+    set_default("PS3_TITLE", "Ryu ga Gotoku Kenzan! (Android 30fps)");
+    set_default("PS3_NP_STRICT_OFFLINE", "1");
+    set_default("GCM_SEMA_ACQUIRE", "1");
+    set_default("GCM_SEMA_ACQUIRE_MS", "50");
+    set_default("GCM_NO_TITLE_RECYCLE", "1");
+    set_default("KZ_FLIPSEMA", "1");
+    set_default("KZ_VSYNC", "1");
+    set_default("PS3_RUMBLE", "0");
+    set_default("PS3RECOMP_SHADOW_RES", "1");
+    set_default("PS3RECOMP_VP_PRECISE", "1");
+    set_default("PS3RECOMP_RENDER_SCALE", "720p");
+    set_default("PS3_NATIVE_JOBS", "0");
+    set_default("PS3_NATIVE_CULL", "0");
+    set_default("PS3_NATIVE_ANIM", "0");
+    set_default("PS3RECOMP_VK_WINDOW", "1");
+    set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
+
+    const char* logdir = getenv("KZ_ANDROID_LOG_DIR");
+    if (logdir && logdir[0]) {
+        mkdir(logdir, 0755);
+        char outp[1024], errp[1024];
+        snprintf(outp, sizeof outp, "%s/last_run_out.txt", logdir);
+        snprintf(errp, sizeof errp, "%s/last_run_err.txt", logdir);
+        freopen(outp, "w", stdout);
+        freopen(errp, "w", stderr);
+        setvbuf(stdout, nullptr, _IONBF, 0);
+        setvbuf(stderr, nullptr, _IONBF, 0);
+    }
+
+    static char eboot_buf[1024];
+    const char* vfs = getenv("PS3_VFS_ROOT");
+    const char* fallback = getenv("KZ_ANDROID_EBOOT");
+    eboot_buf[0] = 0;
+    if (vfs && vfs[0]) {
+        char cand[1024];
+        snprintf(cand, sizeof cand, "%s/PS3_GAME/USRDIR/EBOOT.elf", vfs);
+        if (FILE* f = fopen(cand, "rb")) { fclose(f); snprintf(eboot_buf, sizeof eboot_buf, "%s", cand); }
+    }
+    if (!eboot_buf[0] && fallback && fallback[0]) {
+        snprintf(eboot_buf, sizeof eboot_buf, "%s", fallback);
+    }
+    if (*argc < 2 && eboot_buf[0]) {
+        static char* nargv[3];
+        nargv[0] = (*argc > 0 && (*argv)[0]) ? (*argv)[0] : (char*)"KenzanRecomp";
+        nargv[1] = eboot_buf;
+        nargv[2] = nullptr;
+        *argc = 2;
+        *argv = nargv;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "KenzanRecomp", "Starting Android 30fps build: eboot=%s vfs=%s mod=%s",
+                        eboot_buf, vfs ? vfs : "(null)", getenv("PS3_GAME_MODULE") ? getenv("PS3_GAME_MODULE") : "(null)");
+}
+#endif
+
 int main(int argc, char** argv)
 {
 #ifdef _WIN32
     /* No ELF given: a launcher started the exe itself (bare_start above, GitHub #29). */
     if (argc < 2 && bare_start(&argc, &argv) < 0)
         return 2;
+#elif defined(__ANDROID__)
+    android_setup_env_and_logs(&argc, &argv);
 #endif
     if (argc < 2) {
         printf("usage: %s <PPU ELF>\n", argv[0]);

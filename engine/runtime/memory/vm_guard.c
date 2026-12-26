@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(__x86_64__) || defined(_M_X64)
+
 #define VMG_RAW_BASE   0xE0000000u   /* = runtime/spu/spu_raw.h SPU_RAW_BASE ... */
 #define VMG_RAW_STRIDE 0x00100000u
 #define VMG_RAW_COUNT  6u
@@ -324,3 +326,13 @@ void vm_guard_counts(uint64_t out[3])
 {
     for (int i = 0; i < 3; i++) out[i] = (uint64_t)__atomic_load_n(&s_cnt[i], __ATOMIC_RELAXED);
 }
+#else
+int vm_guard_decode(const uint8_t* c, vmg_insn* o) { (void)c; (void)o; return 0; }
+int vm_guard_install(uint8_t* vb, unsigned flags, vmg_load_fn raw_load, vmg_store_fn raw_store)
+{
+    (void)vb; (void)flags; (void)raw_load; (void)raw_store;
+    return -1;
+}
+unsigned vm_guard_armed(void) { return 0; }
+void vm_guard_counts(uint64_t out[3]) { out[0] = out[1] = out[2] = 0; }
+#endif

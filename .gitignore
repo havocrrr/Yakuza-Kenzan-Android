@@ -16,3 +16,17 @@ input.toml
 # debug scratch (decompiled game shaders)
 tools/vpdiff
 /mods/
+# Android build outputs and local/copyrighted artifacts
+android-app/local.properties
+android-app/.gradle/
+android-app/app/build/
+android-app/app/src/main/assets/
+android-app/app/src/main/jniLibs/
+android-app/app/src/main/java/org/libsdl/
+*.apk
+*.aab
+*.so
+*.elf
+*.prx
+*.sprx
+EBOOT.BIN

@@ -1,0 +1,151 @@
+package com.kenzanrecomp.android;
+
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.system.Os;
+import android.util.Log;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.RelativeLayout;
+
+import org.libsdl.app.SDLActivity;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+
+public class KenzanActivity extends SDLActivity {
+    private static final String TAG = "KenzanRecomp";
+
+    public static native void nativeSetTouchPadState(
+            int buttons, int lx, int ly, int rx, int ry, int l2, int r2);
+
+    public static native void nativeToggleOverlayMenu();
+
+    @Override
+    protected String[] getLibraries() {
+        return new String[] {
+                "c++_shared",
+                "SDL2",
+                "main"
+        };
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        setupEnvironmentBeforeNative();
+        super.onCreate(savedInstanceState);
+
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
+        hideSystemUi();
+
+        if (mLayout != null) {
+            TouchOverlayView overlay = new TouchOverlayView(this);
+            RelativeLayout.LayoutParams params = new RelativeLayout.LayoutParams(
+                    RelativeLayout.LayoutParams.MATCH_PARENT,
+                    RelativeLayout.LayoutParams.MATCH_PARENT);
+            mLayout.addView(overlay, params);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) hideSystemUi();
+    }
+
+    private void hideSystemUi() {
+        View decor = getWindow().getDecorView();
+        decor.setSystemUiVisibility(
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN);
+    }
+
+    private void setupEnvironmentBeforeNative() {
+        File baseExt = getExternalFilesDir(null);
+        if (baseExt == null) baseExt = getFilesDir();
+
+        File hdd0 = new File(baseExt, "hdd0");
+        File hdd1 = new File(baseExt, "hdd1");
+        File flash = new File(baseExt, "dev_flash");
+        File cache = new File(baseExt, "shader_cache");
+        File logs = new File(baseExt, "logs");
+        File gameDefault = new File(baseExt, "game");
+        for (File d : new File[]{hdd0, hdd1, flash, cache, logs, gameDefault}) {
+            if (!d.exists()) d.mkdirs();
+        }
+
+        String vfsRoot = getIntent().getStringExtra("vfs_root");
+        if (vfsRoot == null || vfsRoot.isEmpty()) {
+            if (new File(gameDefault, "PS3_GAME/USRDIR").isDirectory()) {
+                vfsRoot = gameDefault.getAbsolutePath();
+            } else if ((Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager())
+                    && new File("/sdcard/Kenzan/PS3_GAME/USRDIR").isDirectory()) {
+                vfsRoot = "/sdcard/Kenzan";
+            } else {
+                vfsRoot = gameDefault.getAbsolutePath();
+            }
+        }
+
+        File ebootOut = new File(getFilesDir(), "EBOOT.elf");
+        extractAssetIfNeeded("EBOOT.elf", ebootOut);
+
+        String modPath = getApplicationInfo().nativeLibraryDir + "/libInfamous2Game.so";
+        setEnv("PS3_VFS_ROOT", vfsRoot);
+        setEnv("PS3_HDD0_ROOT", hdd0.getAbsolutePath());
+        setEnv("PS3_HDD1_ROOT", hdd1.getAbsolutePath());
+        setEnv("PS3_DEV_FLASH", flash.getAbsolutePath());
+        setEnv("PS3RECOMP_SPIRV_CACHE", cache.getAbsolutePath());
+        setEnv("PS3_GAME_MODULE", modPath);
+        setEnv("KZ_ANDROID_EBOOT", ebootOut.getAbsolutePath());
+        setEnv("KZ_ANDROID_LOG_DIR", logs.getAbsolutePath());
+        setEnv("KZ_FPS", "30");
+        setEnv("PS3_TITLE", "Ryu ga Gotoku Kenzan! (Android 30fps)");
+
+        Log.i(TAG, "Env configured: vfs=" + vfsRoot + " mod=" + modPath + " eboot=" + ebootOut.getAbsolutePath());
+    }
+
+    private void setEnv(String key, String value) {
+        try {
+            Os.setenv(key, value, true);
+        } catch (Exception e) {
+            Log.e(TAG, "setenv failed for " + key, e);
+        }
+    }
+
+    private void extractAssetIfNeeded(String assetName, File dest) {
+        try {
+            long expectedSize = -1;
+            try (InputStream probe = getAssets().open(assetName)) {
+                byte[] skipBuf = new byte[65536];
+                long total = 0;
+                int r;
+                while ((r = probe.read(skipBuf)) > 0) total += r;
+                expectedSize = total;
+            }
+            if (dest.isFile() && expectedSize > 0 && dest.length() == expectedSize) {
+                return;
+            }
+            try (InputStream in = getAssets().open(assetName);
+                 FileOutputStream out = new FileOutputStream(dest)) {
+                byte[] buf = new byte[65536];
+                int r;
+                while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+            }
+            Log.i(TAG, "Extracted " + assetName + " (" + dest.length() + " bytes)");
+        } catch (Exception e) {
+            Log.e(TAG, "Failed extracting asset " + assetName, e);
+        }
+    }
+}

@@ -200,7 +200,7 @@ __attribute__((constructor)) static void kz_dump_start(void)
  * innermost first. Addresses are printed relative to the executable's load base;
  * resolve them with tools/kz_symbolize.sh. No ptrace needed.
  * -------------------------------------------------------------------------*/
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
 #include <execinfo.h>
 #include <signal.h>
 #include <dirent.h>
@@ -329,7 +329,7 @@ __attribute__((constructor)) static void kz_bt_start(void)
  * by the main thread only when the value looks like the (sin, cos) float pair that
  * clobbered func_0089D804's count slot at 0x0FEFF4D8. Armed from ppu_run (engine).
  * -------------------------------------------------------------------------*/
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
 #include <errno.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>

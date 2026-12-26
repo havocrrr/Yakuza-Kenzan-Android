@@ -2001,7 +2001,13 @@ static int spu_ch_spin(spu_context* ctx, uint32_t channel)
     const long long end = t0.QuadPart + s_spin_qpc;
     unsigned turn = 0;
     do {
-        for (int k = 0; k < 8; k++) _mm_pause();
+        for (int k = 0; k < 8; k++) {
+#if defined(__aarch64__) || defined(__arm__)
+            __asm__ __volatile__("yield");
+#else
+            _mm_pause();
+#endif
+        }
         if (__atomic_load_n(&ctx->stop_request, __ATOMIC_RELAXED)) return 1;
         if ((s_spin_lean && (++turn & 63u)) ? spu_ch_ready_lean(ctx, channel) : spu_ch_ready(ctx, channel))
             return 1;
@@ -4640,7 +4646,7 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
         /* The host stack still holds the lifted functions that branched
          * here (func_<image>_<lsa> frames): name them, so a branch into data
          * says which code computed the target. */
-#if defined(__APPLE__) || defined(__linux__)
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__ANDROID__))
         { void* bt[24]; const int nb = backtrace(bt, 24);
 #if defined(__APPLE__)
           /* Lifted SPU functions are mostly static: `atos -o <exe> -l <base>`

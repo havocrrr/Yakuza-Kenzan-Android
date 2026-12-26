@@ -600,9 +600,11 @@ static void cellFsRead(ppu_context* ctx)
       { static const char* want = (const char*)-1;
         if (want == (const char*)-1) want = getenv("FS_READ_HOSTBT");
         if (want && *want && fd>=0 && fd<64 && strstr(g_fd_path[fd], want)) {
+#ifndef __ANDROID__
             void* fr[48]; int k = backtrace(fr, 48);
             fprintf(stderr, "[fs] read-bt fd=%d:\n", fd);
             backtrace_symbols_fd(fr, k, 2);
+#endif
         } }
 #endif
       if ((_n % 2000)==0) { fprintf(stderr,"[fs] read summary after %d reads:",_n);

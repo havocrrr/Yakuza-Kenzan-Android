@@ -71,6 +71,9 @@ volatile uint32_t g_pad_inject_mask;
     #include <dlfcn.h>                      /* SDL 2.24's virtual pad, looked up at run time */
     #include "gamecontrollerdb_linux.h"     /* (Kenzan) SDL_GameControllerDB, Linux lines (zlib) */
     #include <pthread.h>                    /* the controller thread */
+    #ifdef __ANDROID__
+      #include <jni.h>
+    #endif
   #endif
 #endif
 
@@ -1099,10 +1102,88 @@ int cellPad_host_controller_names(char (*out)[128], int max)
     return n;
 }
 
+#ifdef __ANDROID__
+static uint32_t g_and_touch_btns = 0;
+static int16_t  g_and_touch_lx = 0, g_and_touch_ly = 0, g_and_touch_rx = 0, g_and_touch_ry = 0;
+static uint8_t  g_and_touch_l2 = 0, g_and_touch_r2 = 0;
+static int      g_and_touch_active = 0;
+
+JNIEXPORT void JNICALL
+Java_com_kenzanrecomp_android_KenzanActivity_nativeSetTouchPadState(
+    JNIEnv* env, jclass clazz, jint buttons, jint lx, jint ly, jint rx, jint ry, jint l2, jint r2)
+{
+    (void)env; (void)clazz;
+    __atomic_store_n(&g_and_touch_btns, (uint32_t)buttons, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_and_touch_lx,   (int16_t)lx,       __ATOMIC_RELEASE);
+    __atomic_store_n(&g_and_touch_ly,   (int16_t)ly,       __ATOMIC_RELEASE);
+    __atomic_store_n(&g_and_touch_rx,   (int16_t)rx,       __ATOMIC_RELEASE);
+    __atomic_store_n(&g_and_touch_ry,   (int16_t)ry,       __ATOMIC_RELEASE);
+    __atomic_store_n(&g_and_touch_l2,   (uint8_t)l2,       __ATOMIC_RELEASE);
+    __atomic_store_n(&g_and_touch_r2,   (uint8_t)r2,       __ATOMIC_RELEASE);
+    __atomic_store_n(&g_and_touch_active, 1,               __ATOMIC_RELEASE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_kenzanrecomp_android_KenzanActivity_nativeToggleOverlayMenu(JNIEnv* env, jclass clazz)
+{
+    (void)env; (void)clazz;
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_KEYDOWN;
+    ev.key.keysym.sym = SDLK_F2;
+    ev.key.keysym.scancode = SDL_SCANCODE_F2;
+    ev.key.state = SDL_PRESSED;
+    SDL_PushEvent(&ev);
+    ev.type = SDL_KEYUP;
+    ev.key.state = SDL_RELEASED;
+    SDL_PushEvent(&ev);
+}
+
+static void pad_android_merge_touch(void)
+{
+    const uint32_t tbtns = __atomic_load_n(&g_and_touch_btns, __ATOMIC_ACQUIRE);
+    const int16_t  tlx   = __atomic_load_n(&g_and_touch_lx,   __ATOMIC_ACQUIRE);
+    const int16_t  tly   = __atomic_load_n(&g_and_touch_ly,   __ATOMIC_ACQUIRE);
+    const int16_t  trx   = __atomic_load_n(&g_and_touch_rx,   __ATOMIC_ACQUIRE);
+    const int16_t  try_  = __atomic_load_n(&g_and_touch_ry,   __ATOMIC_ACQUIRE);
+    const uint8_t  tl2   = __atomic_load_n(&g_and_touch_l2,   __ATOMIC_ACQUIRE);
+    const uint8_t  tr2   = __atomic_load_n(&g_and_touch_r2,   __ATOMIC_ACQUIRE);
+
+    PadHostState* hs = &s_host_state[0];
+    if (!hs->connected) {
+        memset(hs, 0, sizeof *hs);
+        hs->connected = 1;
+        hs->analog_lx = hs->analog_ly = 128;
+        hs->analog_rx = hs->analog_ry = 128;
+    }
+    const u16 btns = (u16)(hs->buttons | (tbtns & 0xFFFFu));
+    hs->buttons = btns;
+    if (abs(tlx) > 1000) hs->analog_lx = (u8)(((int)tlx + 32768) >> 8);
+    if (abs(tly) > 1000) hs->analog_ly = (u8)(((int)tly + 32768) >> 8);
+    if (abs(trx) > 1000) hs->analog_rx = (u8)(((int)trx + 32768) >> 8);
+    if (abs(try_) > 1000) hs->analog_ry = (u8)(((int)try_ + 32768) >> 8);
+    if (tl2 > hs->trigger_l2) hs->trigger_l2 = tl2;
+    if (tr2 > hs->trigger_r2) hs->trigger_r2 = tr2;
+    if (tbtns & CELL_PAD_CTRL_UP)       hs->press_up       = 255;
+    if (tbtns & CELL_PAD_CTRL_DOWN)     hs->press_down     = 255;
+    if (tbtns & CELL_PAD_CTRL_LEFT)     hs->press_left     = 255;
+    if (tbtns & CELL_PAD_CTRL_RIGHT)    hs->press_right    = 255;
+    if (tbtns & CELL_PAD_CTRL_TRIANGLE) hs->press_triangle = 255;
+    if (tbtns & CELL_PAD_CTRL_CIRCLE)   hs->press_circle   = 255;
+    if (tbtns & CELL_PAD_CTRL_CROSS)    hs->press_cross    = 255;
+    if (tbtns & CELL_PAD_CTRL_SQUARE)   hs->press_square   = 255;
+    if (tbtns & CELL_PAD_CTRL_L1)       hs->press_l1       = 255;
+    if (tbtns & CELL_PAD_CTRL_R1)       hs->press_r1       = 255;
+}
+#endif
+
 static void pad_poll_sdl2(void)
 {
     if (pad_sdl_off()) {
         for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) s_host_state[i].connected = 0;
+#ifdef __ANDROID__
+        pad_android_merge_touch();
+#endif
         return;
     }
     /* The controllers' raw inputs: the controller thread's newest snapshot
@@ -1202,6 +1283,9 @@ static void pad_poll_sdl2(void)
         s_host_state[i].press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
         s_host_state[i].press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
     }
+#ifdef __ANDROID__
+    pad_android_merge_touch();
+#endif
     g_pad_overlay_raw = raw_all;
 }
 

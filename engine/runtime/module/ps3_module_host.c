@@ -286,7 +286,11 @@ int ps3_module_attach(void)
     void* h = dlopen(upath, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         snprintf(s_why, sizeof s_why, "%s", dlerror());
-        if (strstr(s_why, "static TLS")) static_tls_restart();   /* returns only when it cannot */
+        if (strstr(s_why, "static TLS")) {
+#ifndef __ANDROID__
+            static_tls_restart();   /* returns only when it cannot */
+#endif
+        }
         fail_message(upath);
         return -1;
     }

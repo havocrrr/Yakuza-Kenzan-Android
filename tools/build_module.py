@@ -28,7 +28,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IS_WIN = os.name == "nt"
-MODULE_FILE = {"windows": "Infamous2Game.dll", "linux": "libInfamous2Game.so"}
+MODULE_FILE = {"windows": "Infamous2Game.dll", "linux": "libInfamous2Game.so", "android": "libInfamous2Game.so"}
 
 
 def die(msg):
@@ -36,10 +36,18 @@ def die(msg):
     sys.exit(1)
 
 
-def find_llvm(host, llvm):
+def find_llvm(host, llvm, ndk=None, android_api=29):
     """(cc, linker, bin dir) of the LLVM folder: clang-cl/lld-link on Windows (clang --driver-mode=cl
     and lld -flavor link when only clang.exe and lld.exe are there: the slim toolchain),
-    clang/ld.lld on Linux."""
+    clang/ld.lld on Linux, NDK aarch64-linux-android<api>-clang/clang++ on Android."""
+    if host == "android":
+        ndk_dir = ndk or os.environ.get("ANDROID_NDK") or "/opt/android-sdk/ndk/27.3.13750724"
+        b = os.path.join(ndk_dir, "toolchains", "llvm", "prebuilt", "linux-x86_64", "bin")
+        cc = os.path.join(b, f"aarch64-linux-android{android_api}-clang")
+        ld = os.path.join(b, f"aarch64-linux-android{android_api}-clang++")
+        if os.path.isfile(cc) and os.path.isfile(ld):
+            return cc, ld, b
+        die(f"Android NDK clang not found at {cc}")
     cands = []
     if llvm:
         cands.append(llvm)
@@ -168,9 +176,14 @@ def linux_flags(group, port, tk, a, src=""):
            eng("libs", "video"), port]
     if group in ("spu", "mod"):
         inc = [eng("runtime", "spu")] + inc
-    tls = ["-ftls-model=initial-exec"]
+    if a.host == "android":
+        tls = []
+        plt = []
+    else:
+        tls = ["-ftls-model=initial-exec"]
+        plt = ["-fno-plt"]
     common = ["-Wall", "-Wextra", "-Wno-unused-parameter", "-fno-strict-aliasing", "-fwrapv",
-              "-fPIC", "-fvisibility=hidden", "-fno-plt"] + tls
+              "-fPIC", "-fvisibility=hidden"] + plt + tls
     defs = ["-DPS3RECOMP_RSX_VULKAN", "-DSDL_MAIN_HANDLED", "-DPS3_GAME_MODULE=1"]
     if group == "ppu":
         f = ["-x", "c++", "-std=gnu++20", "-O2", "-DNDEBUG"] + common + ["-w", "-ffp-contract=off"]
@@ -365,7 +378,10 @@ def main():
     ap.add_argument("--jobs", type=int, default=int(os.environ.get("PORT_JOBS") or 0) or (os.cpu_count() or 4))
     ap.add_argument("--pgo", default=os.environ.get("PORT_PGO", ""))
     ap.add_argument("--llvm")
-    ap.add_argument("--host", choices=("windows", "linux"), default="windows" if IS_WIN else "linux")
+    ap.add_argument("--host", choices=("windows", "linux", "android"), default="windows" if IS_WIN else "linux")
+    ap.add_argument("--ndk", help="Android NDK directory (default: /opt/android-sdk/ndk/27.3.13750724)")
+    ap.add_argument("--android-api", type=int, default=29, help="Android API level (default: 29)")
+    ap.add_argument("--engine-lib-dir", help="Android: directory containing libmain.so to link against")
     ap.add_argument("--msvc-env", action="store_true", help="Visual Studio's headers instead of the shim (A/B)")
     ap.add_argument("--keep-going", action="store_true")
     ap.add_argument("--verbose", action="store_true")
@@ -380,12 +396,15 @@ def main():
     if a.host == "windows":
         a.lift_opt = os.environ.get("PORT_LIFT_OPT", "/clang:-O2;/arch:AVX2;/GS-")
         a.spu_arch = os.environ.get("PORT_SPU_ARCH", "/arch:AVX2;-DSPU_LS_FASTPATH=1;-DSPU_FLOAT_RZ_ONLY=1")
+    elif a.host == "android":
+        a.lift_opt = os.environ.get("PORT_LIFT_OPT", "-O2;-march=armv8.2-a;-fno-stack-protector")
+        a.spu_arch = os.environ.get("PORT_SPU_ARCH", "-march=armv8.2-a;-fno-stack-protector;-DSPU_LS_FASTPATH=1;-DSPU_FLOAT_RZ_ONLY=1")
     else:
         a.lift_opt = os.environ.get("PORT_LIFT_OPT", "-O2;-march=x86-64-v3;-fno-stack-protector")
         a.spu_arch = os.environ.get("PORT_SPU_ARCH", "-march=x86-64-v3;-fno-stack-protector;-DSPU_LS_FASTPATH=1;-DSPU_FLOAT_RZ_ONLY=1")
     a.kit = kit_version(a.engine)
     a.xdata = xdata_header(a.engine, out) if a.data_import else None
-    cc, ld, bindir = find_llvm(a.host, a.llvm)
+    cc, ld, bindir = find_llvm(a.host, a.llvm, a.ndk, a.android_api)
     env_msvc = None
     if a.msvc_env:
         sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -460,6 +479,17 @@ def main():
         with open(rsp, "w", encoding="utf-8") as f:
             f.write("\n".join('"%s"' % x for x in args + objs))
         cmd = [ld] + flavor + ["@" + rsp]
+    elif a.host == "android":
+        args = ["-shared", "-fuse-ld=lld", "-o", dst,
+                "-Wl,-soname," + MODULE_FILE["android"],
+                "-Wl,--hash-style=gnu", "-Wl,-z,now", "-Wl,-z,noexecstack",
+                "-Wl,--gc-sections", "-Wl,--icf=all"]
+        tail = ["-lc", "-lm", "-ldl"]
+        if a.engine_lib_dir:
+            tail = ["-L" + os.path.abspath(a.engine_lib_dir), "-lmain"] + tail
+        with open(rsp, "w", encoding="utf-8") as f:
+            f.write("\n".join(args + objs + tail))
+        cmd = [ld, "@" + rsp]
     else:
         args = ["-shared", "-o", dst, "--hash-style=gnu", "-z", "now", "-z", "noexecstack", "--gc-sections",
                 "--icf=all", "-soname", MODULE_FILE["linux"]]

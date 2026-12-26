@@ -11,6 +11,9 @@ void ps3_module_layout_lift(uint32_t out[PS3_MODULE_LAYOUT_WORDS]);   /* ps3_mod
 #if defined(_WIN32)
 #  define PS3_MODULE_EXPORT __declspec(dllexport)
 #  define PS3_MODULE_TLS    __declspec(thread)
+#elif defined(__ANDROID__)
+#  define PS3_MODULE_EXPORT __attribute__((visibility("default")))
+#  define PS3_MODULE_TLS    __thread
 #else
 #  define PS3_MODULE_EXPORT __attribute__((visibility("default")))
 #  define PS3_MODULE_TLS    __thread __attribute__((tls_model("initial-exec")))
@@ -38,6 +41,10 @@ void ps3_module_layout_lift(uint32_t out[PS3_MODULE_LAYOUT_WORDS]);   /* ps3_mod
 PS3_MODULE_VARS(DEF_R, DEF_C)
 #if defined(PS3_MODULE_DATA_IMPORT)
 PS3_MODULE_HVARS(DEF_R)
+#elif defined(__ANDROID__)
+#  define DECL_H(type, name, dims) __attribute__((weak)) type name dims PS3_DIMS_ALIGN(dims);
+PS3_MODULE_HVARS(DECL_H)
+#  undef DECL_H
 #else
 /* the engine headers' own (selectany) definitions, in every TU that includes them */
 #  define DECL_H(type, name, dims) extern type name dims;

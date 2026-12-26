@@ -10,11 +10,14 @@ No emulator while you play.
 [![Latest release](https://img.shields.io/github/v/release/IvanBarbosaFilho/Yakuza-Kenzan-Recomp?label=latest&color=f2b200)](../../releases/latest)
 [![Linux](https://img.shields.io/badge/Linux-AppImage-FCC624?logo=linux&logoColor=black)](#linux)
 [![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)](#windows)
+[![Android arm64](https://img.shields.io/badge/Android-arm64--v8a%20%7C%2030%20FPS-3DDC84?logo=android&logoColor=white)](ANDROID.md)
 [![Renderer: Vulkan](https://img.shields.io/badge/renderer-Vulkan-AC162C?logo=vulkan&logoColor=white)](#how-it-works)
 [![60 / 120 FPS](https://img.shields.io/badge/frame%20rate-30%20%E2%80%A2%2060%20%E2%80%A2%20120-6250d6)](#what-you-get)
 [![English / Japanese](https://img.shields.io/badge/language-English%20%7C%20Japanese-1baf7a)](#which-file-to-download)
 
 </div>
+
+> **Android Port (`arm64-v8a` / Vulkan):** This fork adds an Android port targeting devices like the **Samsung Galaxy S23** with **30 FPS defaults**, **SDL2 physical gamepad support**, and a **multi-touch DualShock 3 overlay** (`HIDE TOUCH` + `MENU` toggle). See **[ANDROID.md](ANDROID.md)** for full architecture notes, build instructions, and device setup. *(Source only — no game data, firmware, or APKs included.)*
 
 > **Beta.** The whole game boots and plays, minigames included, but it has only been played through by a few
 > people on a few PCs. Please [report](../../issues) what you find.

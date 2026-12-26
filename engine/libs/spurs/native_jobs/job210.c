@@ -19,6 +19,13 @@
  * Child streams are read where the job GETs them (EA & ~15, align16((EA & 15) + size), at most 16 KB).
  * Fallbacks (nothing written, the lifted job runs): cull_core.h's CF_* plus OP (an opcode above 20), SKIP0
  * (op 0 of size 0: the job would loop), ALIGN (a record not 4-aligned: the job's quadword loads wrap). */
+#if !defined(__x86_64__) && !defined(_M_X64)
+#include "../wws_njob.h"
+static int run210_stub(wws_njob* nj) { (void)nj; return 0; }
+static int verify210_stub(wws_njob* nj, const uint8_t* ls, const uint32_t buf_ls[WWS_NJOB_SETS]) { (void)nj; (void)ls; (void)buf_ls; return 0; }
+static const char* const s_reasons_stub[] = { NULL };
+const wws_nmod wws_nmod_210 = { 210, "scene walker", run210_stub, verify210_stub, s_reasons_stub, 1u << 1 };
+#else
 #include "cull_core.h"
 #include <stdio.h>
 
@@ -459,4 +466,5 @@ const wws_nmod wws_nmod_210 = { 210, "scene walker", run210, verify210, s_reason
 
 #if defined(__clang__)
 #pragma clang attribute pop
+#endif
 #endif
