@@ -5251,6 +5251,33 @@ def discover_jump_tables(all_insns, read_u32, toc, text_lo, text_hi, func_starts
                 _bases.append((r_base, disp, base_is_ld, disp2, disp2_is_ld))
         _dbg(all_insns[i].addr, f"bases={_bases} toc={toc}")
         if not _bases or not toc:
+            if not _bases:
+                _is_offset_spilled = any(
+                    w.mnemonic == 'add' and
+                    [x.strip() for x in w.operands.split(',')][0] == rC and
+                    any(o in _off for o in [x.strip() for x in w.operands.split(',')][1:]) and
+                    any(b in _cands for b in [x.strip() for x in w.operands.split(',')][1:])
+                    for w in win)
+                if _is_offset_spilled:
+                    _tb = all_insns[i].addr + 4
+                    _tgts = []
+                    for _k in range(4096):
+                        _ea = (_tb + _k * 4) & 0xFFFFFFFF
+                        _fwd = [t for t in _tgts if t > _tb]
+                        if _fwd and _ea >= min(_fwd):
+                            break
+                        _v = read_u32(_ea)
+                        if _v is None:
+                            break
+                        _off32 = _v - (1 << 32) if (_v & 0x80000000) else _v
+                        if _off32 == 0 or (_off32 & 3) != 0 or abs(_off32) > 0x20000:
+                            break
+                        _t = (_tb + _off32) & 0xFFFFFFFF
+                        if not (text_lo <= _t < text_hi):
+                            break
+                        _tgts.append(_t)
+                    if len(_tgts) >= 2:
+                        tables[all_insns[i].addr] = sorted(set(_tgts))
             continue
         toc_candidates = toc if isinstance(toc, (list, tuple)) else [toc]
         best = []
@@ -5891,6 +5918,17 @@ def main() -> None:
                 if k >= 0 and fb[_starts0[k]] > addr:
                     return _starts0[k]
                 return None
+            _exec_ranges = []
+            for _sec in sorted(
+                (s for s in (getattr(elf, "section_headers", None) or [])
+                 if (s.sh_flags & 4) and s.sh_size > 0),
+                key=lambda s: s.sh_addr,
+            ):
+                _lo, _hi = _sec.sh_addr, _sec.sh_addr + _sec.sh_size
+                if _exec_ranges and _lo <= _exec_ranges[-1][1]:
+                    _exec_ranges[-1] = (_exec_ranges[-1][0], max(_exec_ranges[-1][1], _hi))
+                else:
+                    _exec_ranges.append((_lo, _hi))
             enclosed_cases = set()
             for disp, cases in tables.items():
                 if not cases:
@@ -5911,6 +5949,10 @@ def main() -> None:
                 maxc = max(near)
                 kk = bisect.bisect_right(_starts0, maxc)
                 new_end = _starts0[kk] if kk < len(_starts0) else text_hi
+                for _lo, _hi in _exec_ranges:
+                    if _lo <= disp < _hi:
+                        new_end = min(new_end, _hi)
+                        break
                 if new_end > fb[fs]:
                     fb[fs] = new_end
                 enclosed_cases.update(c for c in cases if fs <= c < fb[fs])

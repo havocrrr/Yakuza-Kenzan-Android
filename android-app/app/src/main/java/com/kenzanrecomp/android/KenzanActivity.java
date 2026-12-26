@@ -178,6 +178,7 @@ public class KenzanActivity extends SDLActivity {
         setEnv("PS3_HDD1_ROOT", hdd1.getAbsolutePath());
         setEnv("PS3_DEV_FLASH", flash.getAbsolutePath());
         setEnv("PS3RECOMP_SPIRV_CACHE", cache.getAbsolutePath());
+        setEnv("PS3RECOMP_VK_WINDOW", "1");
         setEnv("PS3RECOMP_VK_SHADER_CACHE", cache.getAbsolutePath());
         setEnv("PS3_OVERLAY_INI", new File(baseExt, "overlay.ini").getAbsolutePath());
         setEnv("PS3RECOMP_VK_PRESENT", "fifo");

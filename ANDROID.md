@@ -60,7 +60,7 @@ An Android (`arm64-v8a`, API 29+) port of [`IvanBarbosaFilho/Yakuza-Kenzan-Recom
 Keep all game/firmware files outside the repository:
 1. Unwrap `EBOOT.BIN` → `EBOOT.elf` using `engine/tools/unfself.py`.
 2. Decrypt your retail `.sprx` modules (`liblv2`, `libsysmodule`, `libsre`, `pxd_shader_ps3.ppu`, and `mng_*_ps3_release_masspro.ppu`) to `.prx` ELFs.
-3. Lift `EBOOT.elf` (`find_functions.py` → `ppu_lifter.py --code-end 0xb160f8 --nonvolatile-locals` → `fix_r1_return.py`), embedded SPU ELFs, firmware PRXs, and minigame PRXs into `<PORT_LIFT>` (`recompiled/`, `spu/`, `lle/`, `lle_spu/`).
+3. Lift `EBOOT.elf` (with `PPU_DETOUR_CAVES=0xbf0000-0xc10000` and `--code-end 0xc10000` for English-patched/code-cave EBOOTs, or `--code-end 0xb2f730` for unpatched JP, plus `--nonvolatile-locals`), then run `tools/fix_r1_return.py` and `tools/check_jumptables.py`. Also lift embedded SPU ELFs, firmware PRXs, and minigame PRXs into `<PORT_LIFT>` (`recompiled/`, `spu/`, `lle/`, `lle_spu/`).
 
 ### 2. Build `libmain.so`
 ```bash
