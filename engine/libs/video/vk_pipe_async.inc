@@ -551,6 +551,10 @@ static void vk_pw_drop_modules(void)
         if (s_pw.mods[i].st == 2 && s_pw.mods[i].m) {
             pvkDestroyShaderModule(s_vk.device, s_pw.mods[i].m, NULL);
             s_pw.mods[i].m = VK_NULL_HANDLE;
+#ifdef __ANDROID__
+            free(s_pw.mods[i].w);
+            s_pw.mods[i].w = NULL;
+#endif
         }
 }
 
@@ -617,7 +621,15 @@ static VkResult vk_pa_create_bg(const VkGraphicsPipelineCreateInfo* gci, VkPipel
     __atomic_add_fetch(&s_pa.bg_pipe_ns, d, __ATOMIC_RELAXED);
     unsigned long long w = __atomic_load_n(&s_pa.bg_pipe_worst, __ATOMIC_RELAXED);
     while (d > w && !__atomic_compare_exchange_n(&s_pa.bg_pipe_worst, &w, d, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-    if (r == VK_SUCCESS && s_sc.pc && d > 1000000ull) __atomic_add_fetch(&s_pa.bg_pc_new, 1u, __ATOMIC_RELAXED);
+    if (r == VK_SUCCESS && s_sc.pc && d > 1000000ull) {
+        __atomic_add_fetch(&s_pa.bg_pc_new, 1u, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+        static u32 s_pa_purge_cnt;
+        if ((__atomic_add_fetch(&s_pa_purge_cnt, 1u, __ATOMIC_RELAXED) & 3u) == 0u ||
+            rsx_vulkan_trim_pending() > 0)
+            vk_android_purge_heap();
+#endif
+    }
     return r;
 }
 
@@ -639,9 +651,14 @@ static void vk_pa_run(vk_eng_pipe* P, u32* spv, char* log, u32 log_size, int bg)
         else    s_sc.spv_ns += d;
         VkShaderModule m = VK_NULL_HANDLE;
         if (ok) {
+#ifdef __ANDROID__
+            ok = vk_smod_create_cached(P->key[i], (P->key_ok & (1u << i)) != 0, spv, n,
+                                       &m, &P->smod_shared, (u8)(1u << i)) == 0;
+#else
             VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                                             .codeSize = (size_t)n * 4u, .pCode = spv };
             ok = pvkCreateShaderModule(s_vk.device, &ci, NULL, &m) == VK_SUCCESS;
+#endif
         }
         if (!ok) {
             VK_LOG("engine: %s translation failed%s: %s\n", i ? "fragment" : "vertex",

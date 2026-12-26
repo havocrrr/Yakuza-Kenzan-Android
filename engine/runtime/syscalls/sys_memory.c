@@ -8,6 +8,9 @@
 #include "../../include/ps3emu/ps3_limits.h"   /* PS3RECOMP_LIMITS: runtime gauges */
 #include <stdio.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -91,7 +94,7 @@ static void bump_unlock(void) { pthread_mutex_unlock(&s_bump_mtx); }
  * fits takes the next allocation, zeroed like a fresh one. PS3_MEM_REUSE=0 =
  * the old bump-only window. Under the bump lock. */
 #define MEM_FREE_MAX 256
-static struct { uint32_t addr, size; } s_mem_free[MEM_FREE_MAX];
+static struct { uint32_t addr, size; uint8_t zeroed; } s_mem_free[MEM_FREE_MAX];
 static int      s_mem_free_n;
 static uint32_t s_mem_free_bytes;
 static ps3_lim  s_lim_mem_inuse  = PS3_LIM_INIT("mem_inuse_kb", 0);
@@ -120,7 +123,7 @@ static void mem_note_locked(void)
                 (long)((g_sys_mem_bump_ptr - SYS_MEM_ALLOC_BASE - s_mem_free_bytes) / 1024u) : 0);
     ps3_lim_set(&s_lim_mem_flist, s_mem_free_n);
 }
-static void mem_free_put_locked(uint32_t a, uint32_t sz)
+static void mem_free_put_locked(uint32_t a, uint32_t sz, uint8_t zeroed)
 {
     if (!sz) return;
     if (s_mem_free_n == MEM_FREE_MAX) {
@@ -129,34 +132,38 @@ static void mem_free_put_locked(uint32_t a, uint32_t sz)
     }
     int i = s_mem_free_n;
     while (i > 0 && s_mem_free[i - 1].addr > a) { s_mem_free[i] = s_mem_free[i - 1]; i--; }
-    s_mem_free[i].addr = a; s_mem_free[i].size = sz;
+    s_mem_free[i].addr = a; s_mem_free[i].size = sz; s_mem_free[i].zeroed = zeroed;
     s_mem_free_n++;
     s_mem_free_bytes += sz;
     /* merge with the next, then with the previous */
     if (i + 1 < s_mem_free_n && s_mem_free[i].addr + s_mem_free[i].size == s_mem_free[i + 1].addr) {
         s_mem_free[i].size += s_mem_free[i + 1].size;
+        s_mem_free[i].zeroed = (uint8_t)(s_mem_free[i].zeroed && s_mem_free[i + 1].zeroed);
         memmove(&s_mem_free[i + 1], &s_mem_free[i + 2], (size_t)(s_mem_free_n - i - 2) * sizeof s_mem_free[0]);
         s_mem_free_n--;
     }
     if (i > 0 && s_mem_free[i - 1].addr + s_mem_free[i - 1].size == s_mem_free[i].addr) {
         s_mem_free[i - 1].size += s_mem_free[i].size;
+        s_mem_free[i - 1].zeroed = (uint8_t)(s_mem_free[i - 1].zeroed && s_mem_free[i].zeroed);
         memmove(&s_mem_free[i], &s_mem_free[i + 1], (size_t)(s_mem_free_n - i - 1) * sizeof s_mem_free[0]);
         s_mem_free_n--;
     }
 }
 /* The lowest freed range that holds `size` at `align`; 0 = none. */
-static uint32_t mem_free_get_locked(uint32_t size, uint32_t align)
+static uint32_t mem_free_get_locked(uint32_t size, uint32_t align, uint8_t* out_zeroed)
 {
     for (int i = 0; i < s_mem_free_n; i++) {
         const uint32_t lo = s_mem_free[i].addr, end = lo + s_mem_free[i].size;
+        const uint8_t z = s_mem_free[i].zeroed;
         const uint32_t a = VM_ALIGN_UP(lo, align);
         if (a < lo || a + size < a || a + size > end) continue;
         /* take [a, a+size); the head [lo, a) and the tail [a+size, end) go back */
         memmove(&s_mem_free[i], &s_mem_free[i + 1], (size_t)(s_mem_free_n - i - 1) * sizeof s_mem_free[0]);
         s_mem_free_n--;
         s_mem_free_bytes -= end - lo;
-        mem_free_put_locked(lo, a - lo);
-        mem_free_put_locked(a + size, end - (a + size));
+        mem_free_put_locked(lo, a - lo, z);
+        mem_free_put_locked(a + size, end - (a + size), z);
+        *out_zeroed = z;
         return a;
     }
     return 0;
@@ -233,9 +240,10 @@ int64_t sys_memory_allocate(ppu_context* ctx)
     }
 
     /* A freed range first (PS3_MEM_REUSE) */
-    uint32_t alloc_addr = mem_reuse_on() ? mem_free_get_locked(size, alignment) : 0;
+    uint8_t reused_zeroed = 0;
+    uint32_t alloc_addr = mem_reuse_on() ? mem_free_get_locked(size, alignment, &reused_zeroed) : 0;
     if (alloc_addr) {
-        memset(vm_to_host(alloc_addr), 0, size);    /* still committed: zero it as a fresh commit is */
+        if (!reused_zeroed) memset(vm_to_host(alloc_addr), 0, size);
         ps3_lim_add(&s_lim_mem_reused, (long)(size / 1024u));
     } else {
         /* Align bump pointer */
@@ -291,9 +299,17 @@ int64_t sys_memory_free(ppu_context* ctx)
     bump_lock();
     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; i++) {
         if (g_sys_mem_allocs[i].active && g_sys_mem_allocs[i].addr == addr) {
-            s_total_allocated -= g_sys_mem_allocs[i].size;
+            const uint32_t fsize = g_sys_mem_allocs[i].size;
+            s_total_allocated -= fsize;
             g_sys_mem_allocs[i].active = 0;
-            if (mem_reuse_on()) mem_free_put_locked(addr, g_sys_mem_allocs[i].size);
+            if (mem_reuse_on()) {
+                uint8_t zeroed = 0;
+#ifndef _WIN32
+                if (fsize && madvise(vm_to_host(addr), fsize, MADV_DONTNEED) == 0)
+                    zeroed = 1;
+#endif
+                mem_free_put_locked(addr, fsize, zeroed);
+            }
             ps3_lim_add(&s_lim_mem_frees, 1);
             mem_note_locked();
             bump_unlock();

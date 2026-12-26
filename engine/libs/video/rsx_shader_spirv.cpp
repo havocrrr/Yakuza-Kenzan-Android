@@ -27,6 +27,11 @@
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
 
+#ifdef __ANDROID__
+#include <malloc.h>
+#include <mutex>
+#endif
+
 #include <vector>
 
 namespace {
@@ -119,6 +124,21 @@ bool add_float_controls(std::vector<unsigned int>& m)
     return true;
 }
 
+#ifdef __ANDROID__
+std::mutex s_glslang_mx;
+unsigned   s_glslang_calls = 0;
+
+void android_purge_after_glslang()
+{
+    if ((++s_glslang_calls & 3u) != 0u) return;
+#ifdef M_PURGE_ALL
+    mallopt(M_PURGE_ALL, 0);
+#elif defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#endif
+}
+#endif
+
 } // namespace
 
 extern "C" void rsx_spirv_set_nan_preserve(int on) { g_nan_preserve = on ? 1 : 0; }
@@ -139,73 +159,81 @@ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
         put_log(log, log_size, "unknown shader stage", nullptr);
         return -1;
     }
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> lock(s_glslang_mx);
+#endif
     if (!glslang_ready()) {
         put_log(log, log_size, "glslang::InitializeProcess failed", nullptr);
         return -1;
     }
 
-    const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex
-                                                                : EShLangFragment;
-    const EShMessages msgs =
-        (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl);
+    int rc = 0;
+    {
+        const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex
+                                                                    : EShLangFragment;
+        const EShMessages msgs =
+            (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl);
 
-    glslang::TShader shader(lang);
-    const char* strings[1] = { hlsl };
-    shader.setStrings(strings, 1);
-    shader.setEnvInput(glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
-    shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
-    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
-    /* SPIR-V FragCoord.w is 1/w (FXC's SV_POSITION.w is w): tells the FP
-     * decompiler's _rsx_inv_w helper which one it gets. */
-    /* PS3RECOMP_FRAGCOORD_W=w: treat the fragment position's w as the clip w
-     * (the decompiler then emits 1/w) instead of its reciprocal -- a switch
-     * to settle which one this stage's position carries, by looking. */
-    { static int rcp = -1; if (rcp < 0) { const char* e = getenv("PS3RECOMP_FRAGCOORD_W"); rcp = (e && *e == 'w') ? 0 : 1; }
-      if (rcp) shader.setPreamble("#define RSX_FRAGCOORD_W_IS_RCP 1\n"); }
-    shader.setEntryPoint("main");
-    shader.setAutoMapBindings(true);
-    shader.setAutoMapLocations(true);
-    shader.setShiftBinding(glslang::EResTexture, RSX_SPIRV_TEXTURE_BINDING);
-    shader.setShiftBinding(glslang::EResSampler, RSX_SPIRV_SAMPLER_BINDING);
-    if (lang == EShLangVertex) shader.setInvertY(true);
+        glslang::TShader shader(lang);
+        const char* strings[1] = { hlsl };
+        shader.setStrings(strings, 1);
+        shader.setEnvInput(glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
+        shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
+        shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+        /* SPIR-V FragCoord.w is 1/w (FXC's SV_POSITION.w is w): tells the FP
+         * decompiler's _rsx_inv_w helper which one it gets. */
+        /* PS3RECOMP_FRAGCOORD_W=w: treat the fragment position's w as the clip w
+         * (the decompiler then emits 1/w) instead of its reciprocal -- a switch
+         * to settle which one this stage's position carries, by looking. */
+        { static int rcp = -1; if (rcp < 0) { const char* e = getenv("PS3RECOMP_FRAGCOORD_W"); rcp = (e && *e == 'w') ? 0 : 1; }
+          if (rcp) shader.setPreamble("#define RSX_FRAGCOORD_W_IS_RCP 1\n"); }
+        shader.setEntryPoint("main");
+        shader.setAutoMapBindings(true);
+        shader.setAutoMapLocations(true);
+        shader.setShiftBinding(glslang::EResTexture, RSX_SPIRV_TEXTURE_BINDING);
+        shader.setShiftBinding(glslang::EResSampler, RSX_SPIRV_SAMPLER_BINDING);
+        if (lang == EShLangVertex) shader.setInvertY(true);
 
-    if (!shader.parse(GetDefaultResources(), 100, false, msgs)) {
-        put_log(log, log_size, "HLSL parse", shader.getInfoLog());
-        return -1;
+        if (!shader.parse(GetDefaultResources(), 100, false, msgs)) {
+            put_log(log, log_size, "HLSL parse", shader.getInfoLog());
+            rc = -1;
+        } else {
+            glslang::TProgram program;
+            program.addShader(&shader);
+            if (!program.link(msgs)) {
+                put_log(log, log_size, "HLSL link", program.getInfoLog());
+                rc = -1;
+            } else if (!program.mapIO()) {
+                put_log(log, log_size, "HLSL io map", program.getInfoLog());
+                rc = -1;
+            } else {
+                std::vector<unsigned int> spirv;
+                spv::SpvBuildLogger logger;
+                glslang::SpvOptions opts;
+                opts.disableOptimizer = false;     /* run the HLSL legalization passes */
+                glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &logger, &opts);
+                if (spirv.empty()) {
+                    put_log(log, log_size, "SPIR-V generation", logger.getAllMessages().c_str());
+                    rc = -1;
+                } else if ((g_nan_preserve || g_denorm) && !add_float_controls(spirv)) {
+                    put_log(log, log_size, "SPIR-V float controls", "unexpected module head");
+                    rc = -1;
+                } else if (spirv.size() > max_words) {
+                    char n[64];
+                    snprintf(n, sizeof n, "%zu words, room for %u", spirv.size(), max_words);
+                    put_log(log, log_size, "SPIR-V output too large", n);
+                    rc = -1;
+                } else {
+                    memcpy(words, spirv.data(), spirv.size() * sizeof(u32));
+                    *out_words = (u32)spirv.size();
+                }
+            }
+        }
     }
-    glslang::TProgram program;
-    program.addShader(&shader);
-    if (!program.link(msgs)) {
-        put_log(log, log_size, "HLSL link", program.getInfoLog());
-        return -1;
-    }
-    if (!program.mapIO()) {
-        put_log(log, log_size, "HLSL io map", program.getInfoLog());
-        return -1;
-    }
-
-    std::vector<unsigned int> spirv;
-    spv::SpvBuildLogger logger;
-    glslang::SpvOptions opts;
-    opts.disableOptimizer = false;     /* run the HLSL legalization passes */
-    glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &logger, &opts);
-    if (spirv.empty()) {
-        put_log(log, log_size, "SPIR-V generation", logger.getAllMessages().c_str());
-        return -1;
-    }
-    if ((g_nan_preserve || g_denorm) && !add_float_controls(spirv)) {
-        put_log(log, log_size, "SPIR-V float controls", "unexpected module head");
-        return -1;
-    }
-    if (spirv.size() > max_words) {
-        char n[64];
-        snprintf(n, sizeof n, "%zu words, room for %u", spirv.size(), max_words);
-        put_log(log, log_size, "SPIR-V output too large", n);
-        return -1;
-    }
-    memcpy(words, spirv.data(), spirv.size() * sizeof(u32));
-    *out_words = (u32)spirv.size();
-    return 0;
+#ifdef __ANDROID__
+    if (rc == 0) android_purge_after_glslang();
+#endif
+    return rc;
 }
 
 /* The backend's own GLSL passes. Same front end and targets as above, without
@@ -228,52 +256,62 @@ extern "C" int rsx_glsl_to_spirv(const char* glsl, int stage,
         put_log(log, log_size, "unknown shader stage", nullptr);
         return -1;
     }
+#ifdef __ANDROID__
+    std::lock_guard<std::mutex> lock(s_glslang_mx);
+#endif
     if (!glslang_ready()) {
         put_log(log, log_size, "glslang::InitializeProcess failed", nullptr);
         return -1;
     }
 
-    const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex
-                                                                : EShLangFragment;
-    const EShMessages msgs = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules);
+    int rc = 0;
+    {
+        const EShLanguage lang = (stage == RSX_SHADER_STAGE_VERTEX) ? EShLangVertex
+                                                                    : EShLangFragment;
+        const EShMessages msgs = (EShMessages)(EShMsgSpvRules | EShMsgVulkanRules);
 
-    glslang::TShader shader(lang);
-    const char* strings[1] = { glsl };
-    shader.setStrings(strings, 1);
-    shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 100);
-    shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
-    shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
-    shader.setEntryPoint("main");
+        glslang::TShader shader(lang);
+        const char* strings[1] = { glsl };
+        shader.setStrings(strings, 1);
+        shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 100);
+        shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
+        shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+        shader.setEntryPoint("main");
 
-    if (!shader.parse(GetDefaultResources(), 450, false, msgs)) {
-        put_log(log, log_size, "GLSL parse", shader.getInfoLog());
-        return -1;
+        if (!shader.parse(GetDefaultResources(), 450, false, msgs)) {
+            put_log(log, log_size, "GLSL parse", shader.getInfoLog());
+            rc = -1;
+        } else {
+            glslang::TProgram program;
+            program.addShader(&shader);
+            if (!program.link(msgs)) {
+                put_log(log, log_size, "GLSL link", program.getInfoLog());
+                rc = -1;
+            } else {
+                std::vector<unsigned int> spirv;
+                spv::SpvBuildLogger logger;
+                glslang::SpvOptions opts;
+                opts.disableOptimizer = true;
+                glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &logger, &opts);
+                if (spirv.empty()) {
+                    put_log(log, log_size, "SPIR-V generation", logger.getAllMessages().c_str());
+                    rc = -1;
+                } else if (spirv.size() > max_words) {
+                    char n[64];
+                    snprintf(n, sizeof n, "%zu words, room for %u", spirv.size(), max_words);
+                    put_log(log, log_size, "SPIR-V output too large", n);
+                    rc = -1;
+                } else {
+                    memcpy(words, spirv.data(), spirv.size() * sizeof(u32));
+                    *out_words = (u32)spirv.size();
+                }
+            }
+        }
     }
-    glslang::TProgram program;
-    program.addShader(&shader);
-    if (!program.link(msgs)) {
-        put_log(log, log_size, "GLSL link", program.getInfoLog());
-        return -1;
-    }
-
-    std::vector<unsigned int> spirv;
-    spv::SpvBuildLogger logger;
-    glslang::SpvOptions opts;
-    opts.disableOptimizer = true;
-    glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &logger, &opts);
-    if (spirv.empty()) {
-        put_log(log, log_size, "SPIR-V generation", logger.getAllMessages().c_str());
-        return -1;
-    }
-    if (spirv.size() > max_words) {
-        char n[64];
-        snprintf(n, sizeof n, "%zu words, room for %u", spirv.size(), max_words);
-        put_log(log, log_size, "SPIR-V output too large", n);
-        return -1;
-    }
-    memcpy(words, spirv.data(), spirv.size() * sizeof(u32));
-    *out_words = (u32)spirv.size();
-    return 0;
+#ifdef __ANDROID__
+    if (rc == 0) android_purge_after_glslang();
+#endif
+    return rc;
 }
 
 #else /* !PS3RECOMP_HAVE_SPIRV_TRANSLATION */

@@ -262,7 +262,7 @@ static void vk_vram_collect(vk_vram_parts* v)
 #define VK_VRAM_HIGH 0.90
 #define VK_VRAM_LOW  0.70
 #ifdef __ANDROID__
-#define VK_VRAM_TEX_FLOOR (64ull << 20)
+#define VK_VRAM_TEX_FLOOR (32ull << 20)
 #else
 #define VK_VRAM_TEX_FLOOR (256ull << 20)
 #endif
@@ -282,7 +282,7 @@ static void vk_vram_pressure(u64 now)
         s_vpress.sim_mb = (b && *b) ? atol(b) : 0;
 #ifdef __ANDROID__
         if (s_vpress.sim_mb <= 0 && !s_vram.budget_ok)
-            s_vpress.sim_mb = 512;
+            s_vpress.sim_mb = 280;
 #endif
         if (s_vpress.sim_mb > 0) fprintf(stderr, "[vram] PS3RECOMP_VRAM_BUDGET_MB=%ld: the budget reaction acts as if "
                                          "the budget were %ld MB\n", s_vpress.sim_mb, s_vpress.sim_mb);

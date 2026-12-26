@@ -678,6 +678,7 @@ extern "C" void infamous2_edge_watch_install(void);  /* edge_watch.c (PS3_EDGE_W
 #include <android/log.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
@@ -977,6 +978,9 @@ static void android_install_crash_handler(void)
 
 static void android_setup_env_and_logs(int* argc, char*** argv)
 {
+#ifdef M_DECAY_TIME
+    mallopt(M_DECAY_TIME, 1);
+#endif
     auto set_default = [](const char* k, const char* v) {
         if (!getenv(k) || !getenv(k)[0]) setenv(k, v, 1);
     };
@@ -1015,13 +1019,17 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("PS3RECOMP_SHARPEN", "0");
     set_default("PS3RECOMP_WTRACK", "0");
     set_default("PS3RECOMP_VK_FIF", "1");
-    set_default("PS3RECOMP_VK_STAGE_MB", "16");
-    set_default("PS3RECOMP_VK_TEXSUB_MB", "128");
-    set_default("PS3RECOMP_ENG_TEXCACHE_MB", "128");
-    set_default("PS3RECOMP_ENG_TEXCACHE", "1024");
+    set_default("PS3RECOMP_VK_STAGE_MB", "8");
+    set_default("PS3RECOMP_VK_TEXSUB_MB", "64");
+    set_default("PS3RECOMP_ENG_TEXCACHE_MB", "48");
+    set_default("PS3RECOMP_ENG_TEXCACHE", "768");
     set_default("PS3RECOMP_VRAM_PRESSURE", "1");
-    set_default("PS3RECOMP_VRAM_BUDGET_MB", "512");
-    set_default("PS3RECOMP_VRAM_LOG", "30");
+    set_default("PS3RECOMP_VRAM_BUDGET_MB", "280");
+    set_default("PS3RECOMP_VRAM_LOG", "15");
+    set_default("PS3RECOMP_VK_DEAD_IMG", "64");
+    set_default("PS3RECOMP_VK_PIPE_COLD_SYNC", "0");
+    set_default("PS3RECOMP_VK_PIPE_ASYNC", "1");
+    set_default("PS3RECOMP_VK_PIPE_HOLD_MS", "0");
     set_default("PS3RECOMP_VK_PIPE_THREADS", "1");
 
     const char* logdir = getenv("KZ_ANDROID_LOG_DIR");

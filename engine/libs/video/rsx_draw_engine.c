@@ -253,8 +253,8 @@ extern u32 ppu_vm_size;
 #define ENG_MAX_PIPELINES  8192
 #define ENG_VC_SIZE        16384u
 #define ENG_IC_SIZE        8192u
-#define ENG_VC_BUDGET      (48ull << 20)
-#define ENG_IC_BUDGET      (16ull << 20)
+#define ENG_VC_BUDGET      (24ull << 20)
+#define ENG_IC_BUDGET      (8ull << 20)
 #else
 #define ENG_MAX_PIPELINES  32768   /* (rsx5) was 8192: the opening fight alone builds ~1200; pipelines are never evicted */
 #define ENG_VC_SIZE        65536u
@@ -3081,11 +3081,25 @@ static void eng_tex_drop(u32 i)
  * index first (eng_tex_drop moves the last entry down: never a pending one).
  * A pass that finds none ends the search for this frame (a miss storm in a
  * scene that needs more than the limit costs one pass, not one per miss). */
+#ifdef __ANDROID__
+extern int rsx_vulkan_trim_pending(void);
+#endif
 static u32 s_tex_novictim_frame = ~0u;
 static void eng_tex_make_room(u32 need)
 {
-    const u64 lim = eng_tex_limit();
-    if (!lim || s_tex_bytes + need <= lim || s_tex_novictim_frame == g.frames) return;
+    u64 lim = eng_tex_limit();
+    int trim = 0;
+#ifdef __ANDROID__
+    trim = rsx_vulkan_trim_pending();
+    if (trim >= 15) {
+        if (!lim) lim = 32ull << 20;
+        else {
+            lim /= 2u;
+            if (lim < (24ull << 20)) lim = 24ull << 20;
+        }
+    }
+#endif
+    if (!lim || s_tex_bytes + need <= lim || (trim < 15 && s_tex_novictim_frame == g.frames)) return;
     u32 cand[ENG_TEX_DROP_MAX];
     u32 nc = 0;
     for (u32 i = 0; i < g.n_textures; i++) {  /* cand: sorted oldest first */
@@ -3098,9 +3112,10 @@ static void eng_tex_make_room(u32 need)
     }
 #ifdef __ANDROID__
     if (!nc) {
+        const u32 min_age = (trim >= 15) ? 2u : 4u;
         for (u32 i = 0; i < g.n_textures; i++) {
             const eng_texture* e = &g.textures[i];
-            if (!e->handle || e->ws_frame + 4u > g.frames || e->icon_atlas) continue;
+            if (!e->handle || e->ws_frame + min_age > g.frames || e->icon_atlas) continue;
             if (nc == ENG_TEX_DROP_MAX && e->last_use_serial >= g.textures[cand[nc - 1u]].last_use_serial) continue;
             u32 k = nc < ENG_TEX_DROP_MAX ? nc++ : nc - 1u;
             while (k && g.textures[cand[k - 1u]].last_use_serial > e->last_use_serial) { cand[k] = cand[k - 1u]; k--; }

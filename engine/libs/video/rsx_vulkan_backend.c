@@ -611,7 +611,7 @@ static VkImageAspectFlags s_vk_ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
  * pool reset at every flush, so nothing a pending draw uses is overwritten.
  * PS3RECOMP_VK_BATCH=0 restores the synchronous path (A/B). */
 #ifdef __ANDROID__
-#define VK_BATCH_SETS 4096u
+#define VK_BATCH_SETS 2048u
 #else
 #define VK_BATCH_SETS 16384u   /* per-draw sets a frame can hold before a mid-frame flush: the Empire City wide shots draw 5-8k (4096 cost a submit-and-wait each such frame) */
 #endif
@@ -620,7 +620,11 @@ static VkImageAspectFlags s_vk_ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
  * every further release flushed the batch and waited for the GPU, and a frame
  * that brings in hundreds of textures evicts as many. PS3RECOMP_VK_DEAD_IMG=<n>
  * (16..1024) runs with fewer (256 = the old size). */
+#ifdef __ANDROID__
+#define VK_BATCH_DEAD_IMG 64u
+#else
 #define VK_BATCH_DEAD_IMG 1024u
+#endif
 static struct {
     int          on;                     /* -1 unread, 0 off, 1 on            */
     int          recording;              /* s_vk.cmd holds batched work       */
@@ -938,7 +942,7 @@ static int vk_find_memory_type(u32 type_bits, VkMemoryPropertyFlags want, u32* o
  * takes it back; contents are undefined, as a fresh image's are (every first
  * use transitions from UNDEFINED, which any layout satisfies). Oldest out. */
 #ifdef __ANDROID__
-#define VK_IMG_POOL 6u
+#define VK_IMG_POOL 2u
 #else
 #define VK_IMG_POOL 24u
 #endif
@@ -1305,12 +1309,15 @@ static void vk_batch_end_pass(void)
     }
 }
 static void vk_bb_forget(void);
+static int s_vk_cmd_release = 0;
 static int vk_begin(void)
 {
     /* Any operation other than a continuing draw starts outside a pass. */
     if (vk_batch_on() && s_batch.recording) { vk_batch_end_pass(); return 0; }
     vk_bb_forget();   /* (track C) a new command buffer: no barrier in it yet */
-    VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, 0), "vkResetCommandBuffer");
+    const VkCommandBufferResetFlags rflags = s_vk_cmd_release ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0;
+    s_vk_cmd_release = 0;
+    VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, rflags), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
     VK_CHECK(pvkBeginCommandBuffer(s_vk.cmd, &bi), "vkBeginCommandBuffer");
@@ -1441,11 +1448,13 @@ static VkDeviceSize vk_arena_need(const vk_buffer* b, VkDeviceSize request, int 
                                   VkDeviceSize cap, const char* what)
 {
     if (overflowed && b->buf && b->size < cap && vk_arena_grow_on()) {
+        VkDeviceSize grown = b->size * 2;
+        if (grown > cap) grown = cap;
         static int said;
         if (said++ < 16)
             VK_LOG("batching: the %s arena filled up mid-frame -- %llu -> %llu MB\n", what,
-                   (unsigned long long)(b->size >> 20), (unsigned long long)((b->size * 2) >> 20));
-        return b->size * 2 > request ? b->size * 2 : request;
+                   (unsigned long long)(b->size >> 20), (unsigned long long)(grown >> 20));
+        return grown > request ? grown : request;
     }
     return request;
 }
@@ -1487,11 +1496,12 @@ static VkDeviceSize vk_stage_floor(void)
     if (!v) {
         const char* e = getenv("PS3RECOMP_VK_STAGE_MB");
 #ifdef __ANDROID__
-        int mb = (e && *e) ? atoi(e) : 16;
+        int mb = (e && *e) ? atoi(e) : 8;
+        if (mb < 8) mb = 8;
 #else
         int mb = (e && *e) ? atoi(e) : 128;
-#endif
         if (mb < 16) mb = 16;
+#endif
         if (mb > 1024) mb = 1024;
         v = (VkDeviceSize)mb << 20;
     }
@@ -1513,7 +1523,7 @@ static int64_t vk_batch_stage(VkDeviceSize bytes)
         const int was_recording = s_batch.recording;   /* a full arena mid-batch, not a first use */
         vk_batch_flush();
 #ifdef __ANDROID__
-        const VkDeviceSize stage_cap = 48ull << 20;
+        const VkDeviceSize stage_cap = 16ull << 20;
 #else
         const VkDeviceSize stage_cap = 1024ull << 20;
 #endif
@@ -1539,8 +1549,8 @@ static int64_t vk_batch_gstage(VkDeviceSize bytes)
         vk_batch_flush();
         const VkDeviceSize old = s_batch.garena.buf ? s_batch.garena.size : 0;
 #ifdef __ANDROID__
-        const VkDeviceSize gstage_cap = 32ull << 20;
-        const VkDeviceSize gstage_floor = 8u << 20;
+        const VkDeviceSize gstage_cap = 16ull << 20;
+        const VkDeviceSize gstage_floor = 4u << 20;
 #else
         const VkDeviceSize gstage_cap = 512ull << 20;
         const VkDeviceSize gstage_floor = 64u << 20;
@@ -1939,7 +1949,11 @@ static void vk_cb_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
  * -------------------------------------------------------------------------*/
 #define VK_SC_VERSION      "ps3recomp-vk-spirv-2"   /* bump: the translation changed (2: one binding per unit) */
 #define VK_SC_PATH         1024u
+#ifdef __ANDROID__
+#define VK_SC_SAVE_EVERY   32u
+#else
 #define VK_SC_SAVE_EVERY   64u
+#endif
 #define VK_SC_SAVE_GAP_NS  2000000000ull     /* periodic saves at most this often   */
 #define VK_SC_IDLE_NS      2000000000ull     /* idle save: no new pipeline this long */
 #define VK_SC_STATS_EVERY  64ull
@@ -2386,7 +2400,7 @@ static int vk_sc_hlsl_to_spirv(const char* hlsl, int stage, u32* words, u32 max_
  * = glslang alone (a = stage, b = 1 ok), who 7 = one .spv write (a = bytes,
  * b = 1 written by the background thread). */
 typedef struct vk_sc_mem_ent { vk_sc_key k; u32 n; u32* w; } vk_sc_mem_ent;
-static struct { vk_sc_mem_ent* e; u32 cap, cnt; } s_scm;      /* RSX thread only */
+static struct { vk_sc_mem_ent* e; u32 cap, cnt; size_t bytes; } s_scm;      /* RSX thread only */
 typedef struct vk_sc_wjob { struct vk_sc_wjob* next; char path[VK_SC_PATH]; size_t bytes; u8 data[]; } vk_sc_wjob;
 static struct {
     int on;                            /* -1 unread */
@@ -2421,6 +2435,9 @@ static const vk_sc_mem_ent* vk_sc_mem_get(vk_sc_key k)
 static void vk_sc_mem_put(vk_sc_key k, const u32* words, u32 n)
 {
     if (vk_sc_mem_get(k)) return;
+#ifdef __ANDROID__
+    if (s_scm.bytes + (size_t)n * 4u > (4u << 20)) return;
+#endif
     if ((s_scm.cnt + 1u) * 2u > s_scm.cap) {           /* grow: load factor <= 1/2 */
         const u32 ncap = s_scm.cap ? s_scm.cap * 2u : 1024u;
         vk_sc_mem_ent* ne = (vk_sc_mem_ent*)calloc(ncap, sizeof *ne);
@@ -2441,6 +2458,7 @@ static void vk_sc_mem_put(vk_sc_key k, const u32* words, u32 n)
     while (s_scm.e[j].w) j = (j + 1u) & (s_scm.cap - 1u);
     s_scm.e[j].k = k; s_scm.e[j].n = n; s_scm.e[j].w = w;
     s_scm.cnt++;
+    s_scm.bytes += (size_t)n * 4u;
 }
 static void vk_sc_wlock(void)
 {
@@ -2660,9 +2678,64 @@ static void vk_sc_stats(const char* when)
 }
 
 #ifdef __ANDROID__
+int rsx_vulkan_trim_pending(void);
 static pthread_mutex_t s_sc_pc_mx = PTHREAD_MUTEX_INITIALIZER;
 static inline void vk_sc_pc_lock(void)   { pthread_mutex_lock(&s_sc_pc_mx); }
 static inline void vk_sc_pc_unlock(void) { pthread_mutex_unlock(&s_sc_pc_mx); }
+static void vk_android_purge_heap(void)
+{
+#ifdef M_PURGE_ALL
+    mallopt(M_PURGE_ALL, 0);
+#elif defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#endif
+}
+#define VK_SMOD_TAB 4096u
+static struct { vk_sc_key k; VkShaderModule mod; } s_smod_tab[VK_SMOD_TAB];
+static u32 s_smod_cnt;
+static pthread_mutex_t s_smod_mx = PTHREAD_MUTEX_INITIALIZER;
+static int vk_smod_create_cached(vk_sc_key k, int key_valid, const u32* spv, u32 words,
+                                 VkShaderModule* out, u8* shared_bits, u8 bit)
+{
+    const int use_key = key_valid && (k.a || k.b);
+    pthread_mutex_lock(&s_smod_mx);
+    u32 slot = 0;
+    if (use_key) {
+        slot = (u32)(k.a ^ (k.b >> 7)) & (VK_SMOD_TAB - 1u);
+        for (;; slot = (slot + 1u) & (VK_SMOD_TAB - 1u)) {
+            if (!s_smod_tab[slot].mod) break;
+            if (s_smod_tab[slot].k.a == k.a && s_smod_tab[slot].k.b == k.b) {
+                *out = s_smod_tab[slot].mod;
+                if (shared_bits) __atomic_fetch_or(shared_bits, bit, __ATOMIC_RELAXED);
+                pthread_mutex_unlock(&s_smod_mx);
+                return 0;
+            }
+        }
+    }
+    VkShaderModule m = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                                    .codeSize = (size_t)words * 4u, .pCode = spv };
+    const VkResult r = pvkCreateShaderModule(s_vk.device, &ci, NULL, &m);
+    if (r == VK_SUCCESS && use_key && s_smod_cnt < 3072u) {
+        s_smod_tab[slot].k = k;
+        s_smod_tab[slot].mod = m;
+        s_smod_cnt++;
+        if (shared_bits) __atomic_fetch_or(shared_bits, bit, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&s_smod_mx);
+    if (r != VK_SUCCESS) return -1;
+    *out = m;
+    return 0;
+}
+static void vk_smod_shutdown(void)
+{
+    pthread_mutex_lock(&s_smod_mx);
+    for (u32 i = 0; i < VK_SMOD_TAB; i++)
+        if (s_smod_tab[i].mod) pvkDestroyShaderModule(s_vk.device, s_smod_tab[i].mod, NULL);
+    memset(s_smod_tab, 0, sizeof s_smod_tab);
+    s_smod_cnt = 0;
+    pthread_mutex_unlock(&s_smod_mx);
+}
 #else
 static inline void vk_sc_pc_lock(void)   {}
 static inline void vk_sc_pc_unlock(void) {}
@@ -2704,6 +2777,9 @@ static void vk_sc_save_pipelines(u32 why)
         }
     }
     free(data);
+#ifdef __ANDROID__
+    vk_android_purge_heap();
+#endif
     const u64 t1 = ps3_ft_now();
     s_sc.save_ns += t1 - t0;
     __atomic_store_n(&s_sc.last_save_ns, t1 - t0, __ATOMIC_RELAXED);
@@ -2827,6 +2903,11 @@ static VkResult vk_sc_create_pipeline(const VkGraphicsPipelineCreateInfo* gci,
      * every run used to re-save (and re-read) the whole file after each 64 pipelines
      * it merely looked up. */
     if (r == VK_SUCCESS && s_sc.pc && t1 - t0 > 1000000ull) {
+#ifdef __ANDROID__
+        static u32 s_sc_purge_cnt;
+        if ((++s_sc_purge_cnt & 3u) == 0u || rsx_vulkan_trim_pending() > 0)
+            vk_android_purge_heap();
+#endif
         s_sc.pc_new++;
         s_sc.pc_last_new = t1;
         if (s_sc.pc_new >= VK_SC_SAVE_EVERY && t1 - s_sc.pc_last_save >= vk_sc_save_gap()) {
@@ -4949,10 +5030,15 @@ void rsx_vulkan_request_trim_memory(int level)
            !__atomic_compare_exchange_n(&s_vk_trim_level, &cur, level, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
     }
 }
+int rsx_vulkan_trim_pending(void)
+{
+    return __atomic_load_n(&s_vk_trim_level, __ATOMIC_RELAXED);
+}
 static void vk_trim_memory_check(void)
 {
     const int lvl = __atomic_exchange_n(&s_vk_trim_level, 0, __ATOMIC_ACQ_REL);
     if (!lvl || !s_vk.device) return;
+    s_vk_cmd_release = 1;
     vk_tq_sync();
     vk_batch_flush();
     vk_fif_wait_other();
@@ -4962,8 +5048,8 @@ static void vk_trim_memory_check(void)
     const u32 np = s_imgpool_n;
     for (u32 k = 0; k < s_imgpool_n; k++) vk_destroy_image_real(&s_imgpool[k]);
     s_imgpool_n = 0;
-#if defined(__ANDROID__) && defined(M_PURGE)
-    mallopt(M_PURGE, 0);
+#ifdef __ANDROID__
+    vk_android_purge_heap();
 #endif
     fprintf(stderr, "[kzmem] trim(level=%d): freed %u pooled images, dropped %u tex / %u vb / %u ib; GPU heap %llu MB\n",
             lvl, np, dt, dv, di, vk_vram_dl_mb());
@@ -6384,7 +6470,7 @@ static u32 vk_ts_alloc(const VkMemoryRequirements* req, u32 type, VkDeviceMemory
     if (__builtin_expect(s_ts.cap_mb < 0, 0)) {
         const char* e = getenv("PS3RECOMP_VK_TEXSUB_MB");
 #ifdef __ANDROID__
-        s_ts.cap_mb = (e && *e) ? atol(e) : 128;
+        s_ts.cap_mb = (e && *e) ? atol(e) : 64;
 #else
         s_ts.cap_mb = (e && *e) ? atol(e) : 1024;
 #endif
@@ -6464,6 +6550,13 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
         return 0;
     }
     if (!mips) mips = 1;
+#ifdef __ANDROID__
+    if (rsx_vulkan_trim_pending() >= 15) {
+        if (s_batch.recording && s_batch.n_dead_img > 0) vk_batch_flush();
+        for (u32 k = 0; k < s_imgpool_n; k++) vk_destroy_image_real(&s_imgpool[k]);
+        s_imgpool_n = 0;
+    }
+#endif
     const u32 hd = vk_eng_alloc();
     if (!hd) return 0;
     vk_eng_obj* o = &s_eobj[hd];
@@ -6842,6 +6935,7 @@ typedef struct vk_eng_pipe {
      * pa_prev / pa_next: the queue (slot + 1). All under s_pa's lock but the
      * module and variant handles, which are stored with release. */
     u8                  key_ok;
+    u8                  smod_shared;
     vk_sc_key           key[3];
     volatile u32        pa_xl, pa_fail, pa_job;
     char*               pa_text[3];
@@ -7059,18 +7153,18 @@ static VkStencilOpState vk_gcm_stencil_face(u32 func, u32 fail, u32 zfail, u32 z
  * translates (vk_pa_run) -- the trace's a = 2. */
 static char* vk_pa_strdup(const char* s);
 static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out,
-                            vk_sc_key* key, u8* key_ok, u8 bit, char** defer)
+                            vk_sc_key* key, u8* key_ok, u8 bit, u8* smod_shared, char** defer)
 {
     const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     u32 words = 0;
     int disk = 0, rc = -1, keyed = 0, ok;
     char* un = vk_hlsl_unarray(hlsl);
     const char* text = un ? un : hlsl;
-    vk_sc_key k;
+    vk_sc_key k = { 0, 0 };
     if (defer) {
         *defer = NULL;
         const int pr = vk_sc_probe(text, stage, s_g.spv, VK_SPV_WORDS, &words, &k);
-        if (pr >= 0) { *key = k; *key_ok |= bit; }
+        if (pr >= 0) { *key = k; *key_ok |= bit; keyed = 1; }
         if (pr == 1) {
             disk = 1;
             ok = words != 0;
@@ -7092,9 +7186,14 @@ static int vk_eng_translate(const char* hlsl, int stage, VkShaderModule* out,
         VK_LOG("engine: %s translation failed: %s\n",
                stage == RSX_SHADER_STAGE_VERTEX ? "vertex" : "fragment", s_g.log);
     } else {
+#ifdef __ANDROID__
+        rc = vk_smod_create_cached(k, keyed, s_g.spv, words, out, smod_shared, bit);
+#else
+        (void)smod_shared;
         VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                                         .codeSize = (size_t)words * 4u, .pCode = s_g.spv };
         rc = pvkCreateShaderModule(s_vk.device, &ci, NULL, out) == VK_SUCCESS ? 0 : -1;
+#endif
     }
     free(un);
     if (ft0) ps3_ft_span(PS3_FT_COMPILE, stage == RSX_SHADER_STAGE_VERTEX ? 1u : 2u,
@@ -7242,12 +7341,18 @@ static u32 vk_eng_pipeline_create_body(void* user, const char* vs_hlsl, const ch
     const int defer = defer_ok && !sbl && vk_pa_xlate_on();
     char* dt[2] = { NULL, NULL };
     if (vk_eng_translate(vs_hlsl, RSX_SHADER_STAGE_VERTEX, &P->vs, &P->key[0], &P->key_ok, 1u,
-                         defer ? &dt[0] : NULL)) { free(ps_pos); free(ps_neg); return 0; }
+                         &P->smod_shared, defer ? &dt[0] : NULL)) { free(ps_pos); free(ps_neg); return 0; }
     if (vk_eng_translate(ps_pos ? ps_pos : ps_hlsl, RSX_SHADER_STAGE_FRAGMENT, &P->fs, &P->key[1], &P->key_ok, 2u,
-                         defer ? &dt[1] : NULL) ||
-        (ps_neg && vk_eng_translate(ps_neg, RSX_SHADER_STAGE_FRAGMENT, &P->fs_neg, &P->key[2], &P->key_ok, 4u, NULL))) {
+                         &P->smod_shared, defer ? &dt[1] : NULL) ||
+        (ps_neg && vk_eng_translate(ps_neg, RSX_SHADER_STAGE_FRAGMENT, &P->fs_neg, &P->key[2], &P->key_ok, 4u,
+                                    &P->smod_shared, NULL))) {
+#ifdef __ANDROID__
+        if (P->fs && !(P->smod_shared & 2u)) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+        if (P->vs && !(P->smod_shared & 1u)) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+#else
         if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
         if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+#endif
         free(dt[0]); free(dt[1]); memset(P, 0, sizeof *P);
         free(ps_pos); free(ps_neg); return 0;
     }
@@ -7411,9 +7516,15 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
     for (u32 t = 0; t < VK_ENG_TOPOLOGIES; t++)
         for (u32 k = 0; k < 8; k++)
             if (P->variant_neg[t][k]) pvkDestroyPipeline(s_vk.device, P->variant_neg[t][k], NULL);
+#ifdef __ANDROID__
+    if (P->vs && !(P->smod_shared & 1u)) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+    if (P->fs && !(P->smod_shared & 2u)) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+    if (P->fs_neg && !(P->smod_shared & 4u)) pvkDestroyShaderModule(s_vk.device, P->fs_neg, NULL);
+#else
     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
     if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
     if (P->fs_neg) pvkDestroyShaderModule(s_vk.device, P->fs_neg, NULL);
+#endif
     memset(P, 0, sizeof *P);
     if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
     s_vk_bind_epoch++;   /* (fastdraw) a token may name it */
@@ -7644,6 +7755,9 @@ static void vk_eng_bind_pipeline(void* user, u32 pipeline) { (void)user; VK_FD_B
 static void vk_eng2_shutdown(void* user)
 {
     for (u32 i = 1; i <= VK_ENG_MAX_PIPE; i++) vk_eng_pipeline_release(user, i);
+#ifdef __ANDROID__
+    vk_smod_shutdown();
+#endif
     vk_eng_drop_framebuffers();
     for (u32 n = 0; n <= RSX_BE_MAX_COLOR_TARGETS; n++)
         if (s_e2.rp[n]) pvkDestroyRenderPass(s_vk.device, s_e2.rp[n], NULL);
@@ -8318,9 +8432,9 @@ static int vk_batch_reserve(VkDeviceSize vb, VkDeviceSize ib, VkDeviceSize ub,
         if (ov_u) rsx_lim_event(RSX_LIM_VK_ARENA_U, 0, "uniform arena full mid-frame: wait, then it grows");
         vk_batch_flush();                       /* idle from here: arenas may grow */
 #ifdef __ANDROID__
-        const VkDeviceSize v_cap = 32ull << 20, v_flr = 8u << 20;
-        const VkDeviceSize i_cap = 16ull << 20, i_flr = 4u << 20;
-        const VkDeviceSize u_cap = 32ull << 20, u_flr = 8u << 20;
+        const VkDeviceSize v_cap = 16ull << 20, v_flr = 8u << 20;
+        const VkDeviceSize i_cap = 8ull << 20, i_flr = 4u << 20;
+        const VkDeviceSize u_cap = 16ull << 20, u_flr = 8u << 20;
 #else
         const VkDeviceSize v_cap = 512ull << 20, v_flr = 32u << 20;
         const VkDeviceSize i_cap = 256ull << 20, i_flr = 8u << 20;
@@ -8381,10 +8495,10 @@ static VkDescriptorSet vk_batch_alloc_set(void)
  * arena before -- host memory. A released handle stays valid for the draws
  * already recorded: it is freed with the batch's dead objects. */
 #ifdef __ANDROID__
-#define VK_VB_CHUNK   (8ull << 20)
-#define VK_VB_CHUNKS  12u                    /* 96 MB ceiling (engine budgets 48 MB VC + 16 MB IC) */
+#define VK_VB_CHUNK   (4ull << 20)
+#define VK_VB_CHUNKS  12u                    /* 48 MB ceiling (engine budgets 24 MB VC + 8 MB IC) */
 #define VK_VB_HANDLES (1u << 15)
-#define VK_VB_CLASSES 61u                    /* 256 B .. 8 MB */
+#define VK_VB_CLASSES 57u                    /* 256 B .. 4 MB */
 #else
 #define VK_VB_CHUNK   (64ull << 20)
 #define VK_VB_CHUNKS  32u                    /* 2 GB ceiling (the engine budgets 512 MB) */
@@ -10786,6 +10900,29 @@ static void vk_wide_decide(void)
 }
 
 #include "vk_vram.inc"                     /* (lowend) video memory: accounting, budget, [vram] */
+
+#ifdef __ANDROID__
+void rsx_vulkan_android_mem_stats(unsigned* out_gpu_mb, unsigned* out_peak_mb,
+                                  unsigned* out_pipes, unsigned* out_tex_entries,
+                                  unsigned* out_tex_mb)
+{
+    unsigned gpu_mb = 0, peak_mb = 0;
+    if (s_vram.dl_heap >= 0) {
+        gpu_mb = (unsigned)(s_vram.heap_bytes[s_vram.dl_heap] >> 20);
+        peak_mb = (unsigned)(s_vram.peak_dl >> 20);
+    }
+    unsigned pipes = (unsigned)(__atomic_load_n(&s_sc.pipes, __ATOMIC_RELAXED) +
+                                __atomic_load_n(&s_pa.bg_pipes, __ATOMIC_RELAXED));
+    unsigned nt = 0;
+    unsigned long long tb = 0;
+    rsx_draw_engine_tex_stats(&nt, &tb);
+    if (out_gpu_mb) *out_gpu_mb = gpu_mb;
+    if (out_peak_mb) *out_peak_mb = peak_mb;
+    if (out_pipes) *out_pipes = pipes;
+    if (out_tex_entries) *out_tex_entries = nt;
+    if (out_tex_mb) *out_tex_mb = (unsigned)(tb >> 20);
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * Public entry points

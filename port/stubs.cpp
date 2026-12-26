@@ -604,7 +604,73 @@ extern "C" void kz_watch_arm_main(void)
 #endif
 
 #ifdef __ANDROID__
+#include <malloc.h>
+
 extern "C" unsigned kz_coh_expire(int age_s);
+extern "C" void rsx_vulkan_request_trim_memory(int level);
+extern "C" void rsx_vulkan_android_mem_stats(unsigned* out_gpu_mb, unsigned* out_peak_mb,
+                                             unsigned* out_pipes, unsigned* out_tex_entries,
+                                             unsigned* out_tex_mb);
+
+static void kz_android_purge_heap(int aggressive)
+{
+#if defined(M_PURGE_ALL)
+    if (aggressive) { mallopt(M_PURGE_ALL, 0); return; }
+#endif
+#if defined(M_PURGE)
+    mallopt(M_PURGE, 0);
+#else
+    (void)aggressive;
+#endif
+}
+
+static void kz_android_read_meminfo(long* out_avail_kb, long* out_swap_free_kb)
+{
+    long avail = -1, swap_free = -1;
+    if (FILE* mf = fopen("/proc/meminfo", "r")) {
+        char line[160];
+        while (fgets(line, sizeof line, mf)) {
+            if (!strncmp(line, "MemAvailable:", 13)) sscanf(line + 13, "%ld", &avail);
+            else if (!strncmp(line, "SwapFree:", 9)) sscanf(line + 9, "%ld", &swap_free);
+            if (avail >= 0 && swap_free >= 0) break;
+        }
+        fclose(mf);
+    }
+    if (out_avail_kb) *out_avail_kb = avail;
+    if (out_swap_free_kb) *out_swap_free_kb = swap_free;
+}
+
+static void kz_android_log_mem(unsigned elapsed, const char* tag, long avail_kb, long swap_free_kb)
+{
+    char rss[32] = "?", hwm[32] = "?", swp[32] = "?", vsz[32] = "?", thr[16] = "?";
+    if (FILE* sf = fopen("/proc/self/status", "r")) {
+        char line[160];
+        while (fgets(line, sizeof line, sf)) {
+            if (!strncmp(line, "VmRSS:", 6)) sscanf(line + 6, "%31s", rss);
+            else if (!strncmp(line, "VmHWM:", 6)) sscanf(line + 6, "%31s", hwm);
+            else if (!strncmp(line, "VmSwap:", 7)) sscanf(line + 7, "%31s", swp);
+            else if (!strncmp(line, "VmSize:", 7)) sscanf(line + 7, "%31s", vsz);
+            else if (!strncmp(line, "Threads:", 8)) sscanf(line + 8, "%15s", thr);
+        }
+        fclose(sf);
+    }
+    char kgsl[32] = "?";
+    char kpath[128];
+    snprintf(kpath, sizeof kpath, "/sys/class/kgsl/kgsl-3d0/proc/%d/gpumem_mapped", (int)getpid());
+    if (FILE* kf = fopen(kpath, "r")) {
+        unsigned long long bytes = 0;
+        if (fscanf(kf, "%llu", &bytes) == 1)
+            snprintf(kgsl, sizeof kgsl, "%lluMB", bytes >> 20);
+        fclose(kf);
+    }
+    unsigned gpu_mb = 0, peak_mb = 0, pipes = 0, tex_n = 0, tex_mb = 0;
+    rsx_vulkan_android_mem_stats(&gpu_mb, &peak_mb, &pipes, &tex_n, &tex_mb);
+    fprintf(stderr,
+            "[kzmem] %u s (%s) VmRSS=%skB VmHWM=%skB VmSwap=%skB VmSize=%skB Thr=%s "
+            "MemAvail=%ldkB SwapFree=%ldkB GPU=%uMB(peak=%uMB) kgsl=%s pipes=%u tex=%u(%uMB)\n",
+            elapsed, tag, rss, hwm, swp, vsz, thr,
+            avail_kb, swap_free_kb, gpu_mb, peak_mb, kgsl, pipes, tex_n, tex_mb);
+}
 
 static void* kz_android_watchdog_thread(void*)
 {
@@ -617,6 +683,9 @@ static void* kz_android_watchdog_thread(void*)
     unsigned last_flips = cellGcm_flip_request_count();
     unsigned same_secs = 0;
     unsigned elapsed = 0;
+    unsigned last_trim_crit = 0;
+    unsigned last_trim_warn = 0;
+    unsigned last_crit_log = 0;
     int stall_dumped = 0;
     int snap_done = 0;
     int dumps = 0;
@@ -638,38 +707,39 @@ static void* kz_android_watchdog_thread(void*)
         } else {
             same_secs += 2;
         }
-        if (elapsed % 30 == 0) {
-            char rss[32] = "?", hwm[32] = "?", swp[32] = "?", vsz[32] = "?", thr[16] = "?", avail[32] = "?";
-            if (FILE* sf = fopen("/proc/self/status", "r")) {
-                char line[160];
-                while (fgets(line, sizeof line, sf)) {
-                    if (!strncmp(line, "VmRSS:", 6)) sscanf(line + 6, "%31s", rss);
-                    else if (!strncmp(line, "VmHWM:", 6)) sscanf(line + 6, "%31s", hwm);
-                    else if (!strncmp(line, "VmSwap:", 7)) sscanf(line + 7, "%31s", swp);
-                    else if (!strncmp(line, "VmSize:", 7)) sscanf(line + 7, "%31s", vsz);
-                    else if (!strncmp(line, "Threads:", 8)) sscanf(line + 8, "%15s", thr);
-                }
-                fclose(sf);
+        long avail_kb = -1, swap_free_kb = -1;
+        kz_android_read_meminfo(&avail_kb, &swap_free_kb);
+        if (avail_kb > 0 && (avail_kb < 450000 || (swap_free_kb >= 0 && swap_free_kb < 131072))) {
+            if (!last_trim_crit || elapsed - last_trim_crit >= 2) {
+                last_trim_crit = elapsed;
+                rsx_vulkan_request_trim_memory(15);
+                kz_android_purge_heap(1);
             }
-            if (FILE* mf = fopen("/proc/meminfo", "r")) {
-                char line[160];
-                while (fgets(line, sizeof line, mf)) {
-                    if (!strncmp(line, "MemAvailable:", 13)) { sscanf(line + 13, "%31s", avail); break; }
-                }
-                fclose(mf);
+            if (!last_crit_log || elapsed - last_crit_log >= 4) {
+                last_crit_log = elapsed;
+                kz_android_log_mem(elapsed, "low-critical", avail_kb, swap_free_kb);
             }
-            fprintf(stderr, "[kzmem] %u s VmRSS=%skB VmHWM=%skB VmSwap=%skB VmSize=%skB Threads=%s MemAvail=%skB\n",
-                    elapsed, rss, hwm, swp, vsz, thr, avail);
+        } else if (avail_kb > 0 && avail_kb < 700000) {
+            if (!last_trim_warn || elapsed - last_trim_warn >= 4) {
+                last_trim_warn = elapsed;
+                rsx_vulkan_request_trim_memory(10);
+                kz_android_purge_heap(0);
+            }
+        }
+        if (elapsed % 10 == 0) {
+            kz_android_log_mem(elapsed, "periodic", avail_kb, swap_free_kb);
         }
         if (dumps < 8 && !snap_done && elapsed == 24) {
             snap_done = 1;
             dumps++;
             fprintf(stderr, "[kzdump] snapshot at %u s (flips=%u)\n", elapsed, flips);
+            kz_android_log_mem(elapsed, "snapshot", avail_kb, swap_free_kb);
             kz_dump_thread(nullptr);
         } else if (dumps < 8 && elapsed >= 12 && same_secs >= 6 && !stall_dumped) {
             stall_dumped = 1;
             dumps++;
             fprintf(stderr, "[kzdump] stall detected (flips=%u unchanged for %us)\n", flips, same_secs);
+            kz_android_log_mem(elapsed, "stall", avail_kb, swap_free_kb);
             kz_dump_thread(nullptr);
         }
     }
