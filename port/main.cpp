@@ -713,6 +713,8 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("PS3_NATIVE_ANIM", "0");
     set_default("PS3RECOMP_VK_WINDOW", "1");
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
+    set_default("PS3RECOMP_VK_PRESENT", "fifo");
+    set_default("PS3RECOMP_AA", "off");
 
     const char* logdir = getenv("KZ_ANDROID_LOG_DIR");
     if (logdir && logdir[0]) {

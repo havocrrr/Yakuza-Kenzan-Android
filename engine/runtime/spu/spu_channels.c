@@ -681,6 +681,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
          * jmp_buf in a dead frame. */
         ctx->host_depth = 0;
         ctx->irq_frame = 0;
+        ctx->drain_ret_pc = 0;
         g_spu_trampoline_fn = 0;
         if (g_spu_jobrec_mode) spu_jobrec_unwound(ctx);
         spu_indirect_branch(ctx);
@@ -4307,7 +4308,14 @@ static __attribute__((noinline)) void spu_indirect_branch_slow(spu_context* ctx)
                   return;
 #endif
               }
-              spu_interp_run(ctx, p);
+              const uint32_t return_pc = ctx->drain_ret_pc;
+              spu_interp_run_until(ctx, p, return_pc);
+              spu_stop_exit_check(ctx);
+              if (ctx->image_id >= 0 && (ctx->status & SPU_STATUS_RUNNING) &&
+                  (!return_pc || (ctx->pc & SPU_LS_MASK) != return_pc) &&
+                  spu_lifted_lookup(ctx, ctx->pc)) {
+                  g_spu_trampoline_fn = spu_indirect_branch;
+              }
               return;
           } }
         spu_halt(ctx);
