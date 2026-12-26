@@ -3900,12 +3900,14 @@ static void vk_window_open_locked(const char* title)
     Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
     const int cap_full = vk_env_on("PS3RECOMP_VK_FULLSCREEN") && vk_env_on("PS3RECOMP_VK_CAPTURE_FRIENDLY");
 #ifdef __ANDROID__
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
     flags = SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN;
     int win_w = (int)s_vk.width, win_h = (int)s_vk.height;
     { SDL_DisplayMode dm;
       if (SDL_GetCurrentDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
           win_w = dm.w; win_h = dm.h;
       } }
+    if (win_w < win_h) { int tmp = win_w; win_w = win_h; win_h = tmp; }
     (void)cap_full;
 #else
     if (vk_env_on("PS3RECOMP_VK_FULLSCREEN") && !cap_full) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
@@ -4365,6 +4367,11 @@ static int vk_create_swapchain(void)
     }
 
     VkSwapchainKHR old = s_vk.swapchain;
+    VkSurfaceTransformFlagBitsKHR pre_transform = caps.currentTransform;
+#ifdef __ANDROID__
+    if (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+        pre_transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#endif
     VkSwapchainCreateInfoKHR sci = {
         .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
         .surface = s_vk.surface, .minImageCount = count,
@@ -4375,7 +4382,7 @@ static int vk_create_swapchain(void)
                       /* (rsx5) game-side screenshots (tests only) read them back */
                       (s_shot.req[0] ? (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) : 0u),
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
-        .preTransform = caps.currentTransform, .compositeAlpha = alpha,
+        .preTransform = pre_transform, .compositeAlpha = alpha,
         .presentMode = mode,
         .clipped = VK_TRUE, .oldSwapchain = old,
     };
@@ -4410,6 +4417,56 @@ static int vk_create_swapchain(void)
     return 0;
 }
 
+static volatile int s_surface_dirty, s_app_background;
+
+static void vk_surface_lost(void)
+{
+    if (!s_vk.windowed || !s_vk.window || !s_vk.device) return;
+    pvkDeviceWaitIdle(s_vk.device);
+    vk_overlay_swapchain_changed(VK_FORMAT_UNDEFINED, 0);
+    if (s_vk.swapchain && pvkDestroySwapchainKHR) {
+        pvkDestroySwapchainKHR(s_vk.device, s_vk.swapchain, NULL);
+        s_vk.swapchain = VK_NULL_HANDLE;
+    }
+    if (s_vk.surface && s_vk.instance && pvkDestroySurfaceKHR) {
+        pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);
+        s_vk.surface = VK_NULL_HANDLE;
+    }
+    if (s_app_background) {
+        s_sc_minimized = 1;
+        return;
+    }
+    ps3_sdl_init_lock();
+    const int ok = SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface);
+    ps3_sdl_init_unlock();
+    if (!ok) {
+        if (!s_sc_minimized)
+            VK_LOG("window surface lost, waiting for new surface (%s)\n", SDL_GetError());
+        s_sc_minimized = 1;
+        return;
+    }
+    const int r = vk_create_swapchain();
+    if (r == 0) {
+        s_sc_minimized = 0;
+        VK_LOG("window surface recreated\n");
+        return;
+    }
+    if (r == VK_SC_NO_AREA) {
+        if (!s_sc_minimized) VK_LOG("window minimized: presenting paused\n");
+        s_sc_minimized = 1;
+        return;
+    }
+#ifdef __ANDROID__
+    if (s_vk.surface && s_vk.instance && pvkDestroySurfaceKHR) {
+        pvkDestroySurfaceKHR(s_vk.instance, s_vk.surface, NULL);
+        s_vk.surface = VK_NULL_HANDLE;
+    }
+    s_sc_minimized = 1;
+#else
+    vk_window_drop("the swapchain could not be recreated after surface loss");
+#endif
+}
+
 static void vk_swapchain_lost(void)
 {
     pvkDeviceWaitIdle(s_vk.device);
@@ -4420,23 +4477,45 @@ static void vk_swapchain_lost(void)
         return;
     }
     s_sc_minimized = 0;
+#ifdef __ANDROID__
+    if (r) vk_surface_lost();
+#else
     if (r) vk_window_drop("the swapchain could not be recreated");
+#endif
 }
 /* 1 when a frame can go to the window: windowed, a swapchain, and -- after a
  * minimize -- the window back with an area (the swapchain rebuilt here). */
 static int vk_window_ready(void)
 {
-    if (!s_vk.windowed || !s_vk.swapchain) return 0;
-    if (!s_sc_minimized) return 1;
+    if (!s_vk.windowed) return 0;
+    if (s_app_background) return 0;
+    if (s_surface_dirty) {
+        s_surface_dirty = 0;
+        vk_tq_sync();
+        vk_surface_lost();
+        return (s_vk.swapchain && !s_sc_minimized) ? 1 : 0;
+    }
+    if (!s_sc_minimized && s_vk.swapchain) return 1;
     static unsigned long long tries;
     if (++tries % 15u) return 0;            /* look a few times a second, not every frame */
     if (s_vk.window && (SDL_GetWindowFlags(s_vk.window) & SDL_WINDOW_MINIMIZED)) return 0;
     vk_tq_sync();                           /* PS3RECOMP_VK_PRESENT_ASYNC: no present still queued */
+    if (!s_vk.surface) {
+        vk_surface_lost();
+        return (s_vk.swapchain && !s_sc_minimized) ? 1 : 0;
+    }
     pvkDeviceWaitIdle(s_vk.device);
     const int r = vk_create_swapchain();
     if (r == VK_SC_NO_AREA) return 0;
     s_sc_minimized = 0;
+#ifdef __ANDROID__
+    if (r) {
+        vk_surface_lost();
+        return (s_vk.swapchain && !s_sc_minimized) ? 1 : 0;
+    }
+#else
     if (r) { vk_window_drop("the swapchain could not be recreated"); return 0; }
+#endif
     VK_LOG("window restored: presenting again\n");
     return 1;
 }
@@ -4668,6 +4747,7 @@ static void vk_present_finish(VkCommandBuffer cmd, VkFence fence, VkSemaphore ac
         const VkResult r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, vk_acquire_timeout(), acq, VK_NULL_HANDLE, &idx);
         vk_pt_note(0, ps3_ft_now() - ta);
         if (r == VK_TIMEOUT || r == VK_NOT_READY) { vk_pt_skip(r); sc = 0; }
+        else if (r == VK_ERROR_SURFACE_LOST_KHR) { vk_surface_lost(); sc = 0; }
         else if (r == VK_ERROR_OUT_OF_DATE_KHR) { vk_swapchain_lost(); sc = 0; }
         else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { VK_LOG("vkAcquireNextImageKHR failed (VkResult %d)\n", (int)r); sc = 0; }
     }
@@ -4758,8 +4838,14 @@ static void vk_present_finish(VkCommandBuffer cmd, VkFence fence, VkSemaphore ac
     const u64 tp = ps3_ft_now();             /* (rsx5) */
     const VkResult r = pvkQueuePresentKHR(s_vk.queue, &pi);
     vk_pt_note(1, ps3_ft_now() - tp);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
+    if (r == VK_ERROR_SURFACE_LOST_KHR) vk_surface_lost();
+#ifdef __ANDROID__
+    else if (r == VK_ERROR_OUT_OF_DATE_KHR) vk_swapchain_lost();
+    else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+#else
+    else if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
     else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+#endif
 }
 static void vk_present_exec(const tq_present_rec* r)
 {
@@ -4844,6 +4930,7 @@ static void vk_present_window_body(void)
     vk_pt_note(0, ps3_ft_now() - ta);
     /* not shown: the frame stays open and goes with the next one, as on a failed acquire */
     if (r == VK_TIMEOUT || r == VK_NOT_READY) { vk_pt_skip(r); return; }
+    if (r == VK_ERROR_SURFACE_LOST_KHR) { vk_surface_lost(); return; }
     if (r == VK_ERROR_OUT_OF_DATE_KHR) { vk_swapchain_lost(); return; }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         VK_LOG("vkAcquireNextImageKHR failed (VkResult %d)\n", (int)r); return;
@@ -4946,8 +5033,14 @@ static void vk_present_window_body(void)
     const u64 tp = ps3_ft_now();             /* (rsx5) */
     r = pvkQueuePresentKHR(s_vk.queue, &pi);
     vk_pt_note(1, ps3_ft_now() - tp);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
+    if (r == VK_ERROR_SURFACE_LOST_KHR) vk_surface_lost();
+#ifdef __ANDROID__
+    else if (r == VK_ERROR_OUT_OF_DATE_KHR) vk_swapchain_lost();
+    else if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+#else
+    else if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) vk_swapchain_lost();
     else if (r != VK_SUCCESS) VK_LOG("vkQueuePresentKHR failed (VkResult %d)\n", (int)r);
+#endif
     if (fif) vk_fif_advance();
 }
 
@@ -11413,6 +11506,19 @@ static int vk_pump_messages_body(void)
         if (vk_lnx_input(&e)) continue;      /* Linux: the keys and the mouse into cellPad's state */
 #endif
         if (e.type == SDL_QUIT) quit = 1;
+        else if (e.type == SDL_APP_WILLENTERBACKGROUND || e.type == SDL_APP_DIDENTERBACKGROUND) {
+            s_app_background = 1;
+            s_sc_minimized = 1;
+        }
+        else if (e.type == SDL_APP_WILLENTERFOREGROUND || e.type == SDL_APP_DIDENTERFOREGROUND) {
+            s_app_background = 0;
+            s_surface_dirty = 1;
+        }
+        else if (e.type == SDL_WINDOWEVENT &&
+                 (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                  e.window.event == SDL_WINDOWEVENT_RESIZED)) {
+            s_present_dirty = 1;
+        }
         else if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) {
             if (s_vk_holding || vk_esc_quits()) quit = 1;
             /* Esc is the game's (START by default, read by cellPad); bound to no

@@ -3,6 +3,7 @@ package com.kenzanrecomp.android;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
@@ -32,6 +33,7 @@ public class SetupActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -191,8 +193,8 @@ public class SetupActivity extends Activity {
         File errFile = new File(getLogDir(), "last_run_err.txt");
         File outFile = new File(getLogDir(), "last_run_out.txt");
         StringBuilder sb = new StringBuilder();
-        appendTail(sb, "=== last_run_err.txt ===", errFile, 4000);
-        appendTail(sb, "\n=== last_run_out.txt ===", outFile, 2000);
+        appendTail(sb, "=== last_run_err.txt ===", errFile, 8000);
+        appendTail(sb, "\n=== last_run_out.txt ===", outFile, 6000);
         if (sb.length() == 0) sb.append("No logs found yet at ").append(getLogDir().getAbsolutePath());
 
         TextView tv = new TextView(this);

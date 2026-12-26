@@ -677,12 +677,23 @@ extern "C" void infamous2_edge_watch_install(void);  /* edge_watch.c (PS3_EDGE_W
 #include <SDL2/SDL_main.h>
 #include <android/log.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static void android_setup_env_and_logs(int* argc, char*** argv)
 {
     auto set_default = [](const char* k, const char* v) {
         if (!getenv(k) || !getenv(k)[0]) setenv(k, v, 1);
     };
+    const char* workdir = getenv("KZ_ANDROID_WORK_DIR");
+    if (workdir && workdir[0]) {
+        chdir(workdir);
+        if (!getenv("PS3_GAMEDATA_ROOT") || !getenv("PS3_GAMEDATA_ROOT")[0]) {
+            char gd[1024];
+            snprintf(gd, sizeof gd, "%s/gamedata", workdir);
+            mkdir(gd, 0755);
+            setenv("PS3_GAMEDATA_ROOT", gd, 1);
+        }
+    }
     set_default("KZ_FPS", "30");
     set_default("PS3_TITLE", "Ryu ga Gotoku Kenzan! (Android 30fps)");
     set_default("PS3_NP_STRICT_OFFLINE", "1");
@@ -733,8 +744,12 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
         *argc = 2;
         *argv = nargv;
     }
-    __android_log_print(ANDROID_LOG_INFO, "KenzanRecomp", "Starting Android 30fps build: eboot=%s vfs=%s mod=%s",
-                        eboot_buf, vfs ? vfs : "(null)", getenv("PS3_GAME_MODULE") ? getenv("PS3_GAME_MODULE") : "(null)");
+    __android_log_print(ANDROID_LOG_INFO, "KenzanRecomp",
+                        "Starting Android 30fps build: eboot=%s vfs=%s workdir=%s gamedata=%s mod=%s",
+                        eboot_buf, vfs ? vfs : "(null)",
+                        workdir ? workdir : "(null)",
+                        getenv("PS3_GAMEDATA_ROOT") ? getenv("PS3_GAMEDATA_ROOT") : "(null)",
+                        getenv("PS3_GAME_MODULE") ? getenv("PS3_GAME_MODULE") : "(null)");
 }
 #endif
 

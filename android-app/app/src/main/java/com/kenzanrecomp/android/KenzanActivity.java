@@ -1,5 +1,6 @@
 package com.kenzanrecomp.android;
 
+import android.content.pm.ActivityInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -33,9 +34,16 @@ public class KenzanActivity extends SDLActivity {
     }
 
     @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         setupEnvironmentBeforeNative();
         super.onCreate(savedInstanceState);
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
 
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 28) {
@@ -53,6 +61,13 @@ public class KenzanActivity extends SDLActivity {
                     RelativeLayout.LayoutParams.MATCH_PARENT);
             mLayout.addView(overlay, params);
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        hideSystemUi();
     }
 
     @Override
@@ -76,13 +91,18 @@ public class KenzanActivity extends SDLActivity {
         File baseExt = getExternalFilesDir(null);
         if (baseExt == null) baseExt = getFilesDir();
 
-        File hdd0 = new File(baseExt, "hdd0");
+        File gamedata = new File(baseExt, "gamedata");
+        File hdd0 = new File(gamedata, "dev_hdd0");
+        File savedata = new File(hdd0, "home/00000001/savedata");
+        File hdd0Game = new File(hdd0, "game");
+        File trophies = new File(gamedata, "trophies");
+        File mods = new File(baseExt, "mods");
         File hdd1 = new File(baseExt, "hdd1");
         File flash = new File(baseExt, "dev_flash");
         File cache = new File(baseExt, "shader_cache");
         File logs = new File(baseExt, "logs");
         File gameDefault = new File(baseExt, "game");
-        for (File d : new File[]{hdd0, hdd1, flash, cache, logs, gameDefault}) {
+        for (File d : new File[]{gamedata, hdd0, savedata, hdd0Game, trophies, mods, hdd1, flash, cache, logs, gameDefault}) {
             if (!d.exists()) d.mkdirs();
         }
 
@@ -102,18 +122,25 @@ public class KenzanActivity extends SDLActivity {
         extractAssetIfNeeded("EBOOT.elf", ebootOut);
 
         String modPath = getApplicationInfo().nativeLibraryDir + "/libInfamous2Game.so";
+        setEnv("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight");
+        setEnv("KZ_ANDROID_WORK_DIR", baseExt.getAbsolutePath());
+        setEnv("PS3_GAMEDATA_ROOT", gamedata.getAbsolutePath());
         setEnv("PS3_VFS_ROOT", vfsRoot);
         setEnv("PS3_HDD0_ROOT", hdd0.getAbsolutePath());
         setEnv("PS3_HDD1_ROOT", hdd1.getAbsolutePath());
         setEnv("PS3_DEV_FLASH", flash.getAbsolutePath());
         setEnv("PS3RECOMP_SPIRV_CACHE", cache.getAbsolutePath());
+        setEnv("KZ_INI", new File(baseExt, "kenzan.ini").getAbsolutePath());
+        setEnv("PS3_INPUT_MAP", new File(baseExt, "input.toml").getAbsolutePath());
+        setEnv("PS3_LOOSE_MODS_DIR", mods.getAbsolutePath());
         setEnv("PS3_GAME_MODULE", modPath);
         setEnv("KZ_ANDROID_EBOOT", ebootOut.getAbsolutePath());
         setEnv("KZ_ANDROID_LOG_DIR", logs.getAbsolutePath());
         setEnv("KZ_FPS", "30");
         setEnv("PS3_TITLE", "Ryu ga Gotoku Kenzan! (Android 30fps)");
 
-        Log.i(TAG, "Env configured: vfs=" + vfsRoot + " mod=" + modPath + " eboot=" + ebootOut.getAbsolutePath());
+        Log.i(TAG, "Env configured: vfs=" + vfsRoot + " gamedata=" + gamedata.getAbsolutePath()
+                + " mod=" + modPath + " eboot=" + ebootOut.getAbsolutePath());
     }
 
     private void setEnv(String key, String value) {
