@@ -613,10 +613,17 @@ static VkResult vk_pa_create_bg(const VkGraphicsPipelineCreateInfo* gci, VkPipel
 {
     const u64 t0 = ps3_ft_now();
     vk_pipe_test_cold();                       /* (perf60) test aid */
+#ifdef __ANDROID__
+    long vsz0 = 0, rss0 = 0;
+    vk_android_statm_kb(&vsz0, &rss0);
+#endif
     vk_sc_pc_lock();
     const VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_sc.pc, 1, gci, NULL, out);
     vk_sc_pc_unlock();
     const u64 d = ps3_ft_now() - t0;
+#ifdef __ANDROID__
+    vk_android_log_pipe("bg", d, vsz0, rss0, r);
+#endif
     __atomic_add_fetch(&s_pa.bg_pipes, 1ull, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_pa.bg_pipe_ns, d, __ATOMIC_RELAXED);
     unsigned long long w = __atomic_load_n(&s_pa.bg_pipe_worst, __ATOMIC_RELAXED);

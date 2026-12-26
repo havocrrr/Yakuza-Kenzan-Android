@@ -118,7 +118,7 @@ public final class DriveLogSync {
         try {
             ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
             if (am == null) return;
-            List<ApplicationExitInfo> list = am.getHistoricalProcessExitReasons(ctx.getPackageName(), 0, 5);
+            List<ApplicationExitInfo> list = am.getHistoricalProcessExitReasons(ctx.getPackageName(), 0, 10);
             StringBuilder sb = new StringBuilder();
             sb.append("=== Android Process Exit History ===\n");
             if (list == null || list.isEmpty()) {
@@ -130,6 +130,7 @@ public final class DriveLogSync {
                             .append(" pid=").append(info.getPid())
                             .append(" reason=").append(exitReasonName(info.getReason()))
                             .append(" status=").append(info.getStatus())
+                            .append(" imp=").append(info.getImportance())
                             .append(" pss=").append(info.getPss() / 1024L).append("MB")
                             .append(" rss=").append(info.getRss() / 1024L).append("MB");
                     String desc = info.getDescription();
@@ -182,7 +183,45 @@ public final class DriveLogSync {
                 .append(", SDK ").append(Build.VERSION.SDK_INT).append(")\n");
         header.append("err_bytes=").append(errFile.isFile() ? errFile.length() : 0)
                 .append(" out_bytes=").append(outFile.isFile() ? outFile.length() : 0)
-                .append("\n\n");
+                .append('\n');
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                header.append("RAM: availMB=").append(mi.availMem / (1024L * 1024L))
+                        .append(" totalMB=").append(mi.totalMem / (1024L * 1024L))
+                        .append(" thresholdMB=").append(mi.threshold / (1024L * 1024L))
+                        .append(" lowMemory=").append(mi.lowMemory)
+                        .append('\n');
+            }
+        } catch (Throwable ignored) {}
+        try {
+            File ext = ctx.getExternalFilesDir(null);
+            File scDir = new File(ext != null ? ext : ctx.getFilesDir(), "shader_cache");
+            if (scDir.isDirectory()) {
+                File pbin = new File(scDir, "pipelines.bin");
+                File prcp = new File(scDir, "pipelines.rcp");
+                long spvCount = 0;
+                long spvBytes = 0;
+                File[] files = scDir.listFiles();
+                if (files != null) {
+                    for (File f : files) {
+                        if (f.isFile() && f.getName().endsWith(".spv")) {
+                            spvCount++;
+                            spvBytes += f.length();
+                        }
+                    }
+                }
+                header.append("ShaderCache: pipelines.bin=")
+                        .append(pbin.isFile() ? (pbin.length() / 1024L) + "KB" : "none")
+                        .append(" pipelines.rcp=")
+                        .append(prcp.isFile() ? (prcp.length() / 1024L) + "KB" : "none")
+                        .append(" spv=").append(spvCount).append("files/")
+                        .append(spvBytes / 1024L).append("KB\n");
+            }
+        } catch (Throwable ignored) {}
+        header.append('\n');
 
         synchronized (SYNC_LOCK) {
             try (FileOutputStream fos = new FileOutputStream(combined, false)) {

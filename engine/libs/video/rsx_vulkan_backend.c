@@ -1309,14 +1309,17 @@ static void vk_batch_end_pass(void)
     }
 }
 static void vk_bb_forget(void);
+#ifdef __ANDROID__
+int rsx_vulkan_trim_pending(void);
+#endif
 static int s_vk_cmd_release = 0;
 static int vk_begin(void)
 {
     /* Any operation other than a continuing draw starts outside a pass. */
     if (vk_batch_on() && s_batch.recording) { vk_batch_end_pass(); return 0; }
     vk_bb_forget();   /* (track C) a new command buffer: no barrier in it yet */
-    const VkCommandBufferResetFlags rflags = s_vk_cmd_release ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0;
-    s_vk_cmd_release = 0;
+    const int rel = __atomic_exchange_n(&s_vk_cmd_release, 0, __ATOMIC_ACQ_REL);
+    const VkCommandBufferResetFlags rflags = rel ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0;
     VK_CHECK(pvkResetCommandBuffer(s_vk.cmd, rflags), "vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                     .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
@@ -1384,6 +1387,10 @@ static void vk_batch_completed(void)
         rsx_lim_cap(RSX_LIM_VK_DSETS, VK_BATCH_SETS); rsx_lim_use(RSX_LIM_VK_DSETS, s_batch.dsets);
         s_batch.flushes++;
         s_batch.flushed_draws += s_batch.draws;
+#ifdef __ANDROID__
+        if (s_batch.draws >= 512u || rsx_vulkan_trim_pending() > 0)
+            __atomic_store_n(&s_vk_cmd_release, 1, __ATOMIC_RELAXED);
+#endif
         if (s_batch.draws > s_batch.max_draws) s_batch.max_draws = s_batch.draws;
         s_batch.draws = 0;
         s_batch.vcur = s_batch.icur = s_batch.ucur = s_batch.scur = s_batch.gcur = 0;
@@ -1947,7 +1954,13 @@ static void vk_cb_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
  * 1 guest, 2 fallback, 3 full-screen pass; who 5 a pipeline-cache save,
  * a = KB written (0: unchanged or failed), b = 0 periodic, 1 idle, 2 shutdown.
  * -------------------------------------------------------------------------*/
+#ifdef __ANDROID__
+#define VK_SC_VERSION      "ps3recomp-vk-spirv-3"   /* 3: Android scalarized VP/FP registers (no dynamic init loops) */
+#define VK_SC_PC_FMT       2u
+#else
 #define VK_SC_VERSION      "ps3recomp-vk-spirv-2"   /* bump: the translation changed (2: one binding per unit) */
+#define VK_SC_PC_FMT       1u
+#endif
 #define VK_SC_PATH         1024u
 #ifdef __ANDROID__
 #define VK_SC_SAVE_EVERY   32u
@@ -2230,7 +2243,7 @@ static void vk_sc_pc_header(u8* out, size_t n, u64 hash)
 {
     memset(out, 0, VK_SC_PC_HEADER);
     memcpy(out, VK_SC_PC_MAGIC, 8);
-    out[8] = 1;                                         /* format 1 */
+    out[8] = (u8)VK_SC_PC_FMT;
     vk_sc_put_le64(out + 16, (u64)n);
     vk_sc_put_le64(out + 24, hash);
 }
@@ -2243,7 +2256,7 @@ static const u8* vk_sc_pc_unwrap(const u8* file, size_t size, u32 vendor, u32 de
 {
     *n = 0;
     if (size < VK_SC_PC_HEADER || memcmp(file, VK_SC_PC_MAGIC, 8) != 0 ||
-        vk_sc_le32(file + 8) != 1u) {
+        vk_sc_le32(file + 8) != VK_SC_PC_FMT) {
         *why = "ignored, not a pipeline cache file"; return NULL;
     }
     const u64 len = vk_sc_le64(file + 16);
@@ -2342,10 +2355,203 @@ static void vk_sc_fingerprint(u32* words, u32 max_words)
  * guest set layout has one binding per unit, which only the second form
  * matches: rewrite the first into it. Returns a malloc'd copy, or NULL when
  * there is nothing to rewrite. */
+#ifdef __ANDROID__
+static u32 s_unarray_fp, s_unarray_vp, s_unarray_regs;
+static inline int vk_hlsl_id_or_dot(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '.';
+}
+#endif
 static char* vk_hlsl_unarray(const char* hlsl)
 {
     static const char tdecl[] = "Texture2D    rsx_tex[16] : register(t0);\n";
     static const char sdecl[] = "SamplerState rsx_samp[16] : register(s0);\n";
+#ifdef __ANDROID__
+    static const char fp_decl[] =
+        "    float4 r[48]; float4 h[48];\n"
+        "    [unroll] for (int _i = 0; _i < 48; _i++) { r[_i] = (float4)0; h[_i] = (float4)0; }\n";
+    static const char vp_vc_decl[] =
+        "    float4 v[16];\n"
+        "    [unroll] for (int _k=0;_k<16;_k++) v[_k]=float4(0,0,0,1);\n";
+    static const char vp_vn_decl[] = "    float4 v[16];\n";
+    static const char vp_rop_decl[] =
+        "    precise float4 r[32]; precise float4 o[16];\n"
+        "    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n"
+        "    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n";
+    static const char vp_ron_decl[] =
+        "    float4 r[32]; float4 o[16];\n"
+        "    [unroll] for (int _i=0;_i<32;_i++) r[_i]=(float4)0;\n"
+        "    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n";
+    static const char vp_cc_decl[] =
+        "    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n";
+    if (!hlsl) return NULL;
+    const int has_tex = strstr(hlsl, tdecl) != NULL || strstr(hlsl, sdecl) != NULL;
+    const char* fp_at = strstr(hlsl, fp_decl);
+    const size_t fp_len = fp_at ? sizeof fp_decl - 1 : 0;
+    const char* vv_at = strstr(hlsl, vp_vc_decl);
+    size_t vv_len = vv_at ? sizeof vp_vc_decl - 1 : 0;
+    if (!vv_at) { vv_at = strstr(hlsl, vp_vn_decl); vv_len = vv_at ? sizeof vp_vn_decl - 1 : 0; }
+    int vp_precise = 0;
+    const char* vro_at = strstr(hlsl, vp_rop_decl);
+    size_t vro_len = vro_at ? sizeof vp_rop_decl - 1 : 0;
+    if (vro_at) vp_precise = 1;
+    else { vro_at = strstr(hlsl, vp_ron_decl); vro_len = vro_at ? sizeof vp_ron_decl - 1 : 0; }
+    const char* vcc_at = strstr(hlsl, vp_cc_decl);
+    const size_t vcc_len = vcc_at ? sizeof vp_cc_decl - 1 : 0;
+
+    int do_fp = fp_at != NULL;
+    int do_vv = vv_at != NULL;
+    int do_vro = vro_at != NULL;
+    int do_vcc = vcc_at != NULL;
+    if (!has_tex && !do_fp && !do_vv && !do_vro && !do_vcc) return NULL;
+
+    u64 fp_rmask = 0, fp_hmask = 0;
+    u32 vp_rmask = 0, vp_omask = 0, vp_vmask = 0, vp_ccmask = 0;
+    if (do_fp || do_vv || do_vro || do_vcc) {
+        for (const char* q = hlsl; *q; ) {
+            if (fp_at && q == fp_at) { q += fp_len; continue; }
+            if (vv_at && q == vv_at) { q += vv_len; continue; }
+            if (vro_at && q == vro_at) { q += vro_len; continue; }
+            if (vcc_at && q == vcc_at) { q += vcc_len; continue; }
+            if (q == hlsl || !vk_hlsl_id_or_dot(q[-1])) {
+                int kind = 0; /* 1=r, 2=h, 3=o, 4=v, 5=cc */
+                size_t kl = 0;
+                if (q[0] == 'r' && q[1] == '[' && (do_fp || do_vro)) { kind = 1; kl = 2; }
+                else if (q[0] == 'h' && q[1] == '[' && do_fp) { kind = 2; kl = 2; }
+                else if (q[0] == 'o' && q[1] == '[' && do_vro) { kind = 3; kl = 2; }
+                else if (q[0] == 'v' && q[1] == '[' && do_vv) { kind = 4; kl = 2; }
+                else if (q[0] == 'c' && q[1] == 'c' && q[2] == '[' && do_vcc) { kind = 5; kl = 3; }
+                if (kind) {
+                    const char* d = q + kl;
+                    u32 idx = 0, digits = 0;
+                    while (*d >= '0' && *d <= '9' && digits < 4u) {
+                        idx = idx * 10u + (u32)(*d++ - '0');
+                        digits++;
+                    }
+                    const int ok_br = (digits > 0u && *d == ']');
+                    if (kind == 1) {
+                        if (do_fp) { if (ok_br && idx < 48u) fp_rmask |= 1ull << idx; else do_fp = 0; }
+                        if (do_vro) { if (ok_br && idx < 32u) vp_rmask |= 1u << idx; else do_vro = 0; }
+                    } else if (kind == 2) {
+                        if (ok_br && idx < 48u) fp_hmask |= 1ull << idx; else do_fp = 0;
+                    } else if (kind == 3) {
+                        if (ok_br && idx < 16u) vp_omask |= 1u << idx; else do_vro = 0;
+                    } else if (kind == 4) {
+                        if (ok_br && idx < 16u) vp_vmask |= 1u << idx; else do_vv = 0;
+                    } else if (kind == 5) {
+                        if (ok_br && idx < 2u) vp_ccmask |= 1u << idx; else do_vcc = 0;
+                    }
+                    if (ok_br) { q = d + 1; continue; }
+                }
+            }
+            q++;
+        }
+    }
+    if (!has_tex && !do_fp && !do_vv && !do_vro && !do_vcc) return NULL;
+    const size_t len = strlen(hlsl);
+    const size_t cap = len + 12288u;
+    char* out = (char*)malloc(cap);
+    if (!out) return NULL;
+    size_t o = 0;
+    for (const char* q = hlsl; *q; ) {
+        if (o + 128u >= cap) { free(out); return NULL; }
+        if (has_tex && !strncmp(q, tdecl, sizeof tdecl - 1)) {
+            for (u32 u = 0; u < 16; u++) {
+                if (o + 128u >= cap) { free(out); return NULL; }
+                o += (size_t)sprintf(out + o, "Texture2D   rsx_tex%u : register(t%u);\n", u, u);
+            }
+            q += sizeof tdecl - 1; continue;
+        }
+        if (has_tex && !strncmp(q, sdecl, sizeof sdecl - 1)) {
+            for (u32 u = 0; u < 16; u++) {
+                if (o + 128u >= cap) { free(out); return NULL; }
+                o += (size_t)sprintf(out + o, "SamplerState rsx_samp%u : register(s%u);\n", u, u);
+            }
+            q += sizeof sdecl - 1; continue;
+        }
+        if (do_fp && fp_at && q == fp_at) {
+            for (u32 i = 0; i < 48u; i++) if (fp_rmask & (1ull << i)) {
+                if (o + 128u >= cap) { free(out); return NULL; }
+                o += (size_t)sprintf(out + o, "    float4 _kr%u = (float4)0;\n", i);
+            }
+            for (u32 i = 0; i < 48u; i++) if (fp_hmask & (1ull << i)) {
+                if (o + 128u >= cap) { free(out); return NULL; }
+                o += (size_t)sprintf(out + o, "    float4 _kh%u = (float4)0;\n", i);
+            }
+            q += fp_len; continue;
+        }
+        if (do_vv && vv_at && q == vv_at) {
+            for (u32 i = 0; i < 16u; i++) if (vp_vmask & (1u << i)) {
+                if (o + 128u >= cap) { free(out); return NULL; }
+                o += (size_t)sprintf(out + o, "    float4 _kv%u = float4(0,0,0,1);\n", i);
+            }
+            q += vv_len; continue;
+        }
+        if (do_vro && vro_at && q == vro_at) {
+            const char* pr = vp_precise ? "precise " : "";
+            for (u32 i = 0; i < 32u; i++) if (vp_rmask & (1u << i)) {
+                if (o + 128u >= cap) { free(out); return NULL; }
+                o += (size_t)sprintf(out + o, "    %sfloat4 _kr%u = (float4)0;\n", pr, i);
+            }
+            for (u32 i = 0; i < 16u; i++) if (vp_omask & (1u << i)) {
+                if (o + 128u >= cap) { free(out); return NULL; }
+                o += (size_t)sprintf(out + o, "    %sfloat4 _ko%u = float4(0,0,0,1);\n", pr, i);
+            }
+            q += vro_len; continue;
+        }
+        if (do_vcc && vcc_at && q == vcc_at) {
+            for (u32 i = 0; i < 2u; i++) if (vp_ccmask & (1u << i)) {
+                if (o + 128u >= cap) { free(out); return NULL; }
+                o += (size_t)sprintf(out + o, "    float4 _kcc%u = (float4)0;\n", i);
+            }
+            q += vcc_len; continue;
+        }
+        if (has_tex) {
+            const size_t nl = !strncmp(q, "rsx_tex[", 8) ? 8 : !strncmp(q, "rsx_samp[", 9) ? 9 : 0;
+            if (nl && q[nl] >= '0' && q[nl] <= '9') {
+                const char* d = q + nl; u32 v = 0;
+                while (*d >= '0' && *d <= '9') v = v * 10u + (u32)(*d++ - '0');
+                if (*d == ']' && v < 16u) {
+                    o += (size_t)sprintf(out + o, "%s%u", nl == 8 ? "rsx_tex" : "rsx_samp", v);
+                    q = d + 1; continue;
+                }
+            }
+        }
+        if ((do_fp || do_vv || do_vro || do_vcc) && (q == hlsl || !vk_hlsl_id_or_dot(q[-1]))) {
+            const char* pfx = NULL;
+            size_t kl = 0;
+            if (q[0] == 'r' && q[1] == '[' && (do_fp || do_vro)) { pfx = "_kr"; kl = 2; }
+            else if (q[0] == 'h' && q[1] == '[' && do_fp) { pfx = "_kh"; kl = 2; }
+            else if (q[0] == 'o' && q[1] == '[' && do_vro) { pfx = "_ko"; kl = 2; }
+            else if (q[0] == 'v' && q[1] == '[' && do_vv) { pfx = "_kv"; kl = 2; }
+            else if (q[0] == 'c' && q[1] == 'c' && q[2] == '[' && do_vcc) { pfx = "_kcc"; kl = 3; }
+            if (pfx && q[kl] >= '0' && q[kl] <= '9') {
+                const char* d = q + kl; u32 idx = 0;
+                while (*d >= '0' && *d <= '9') idx = idx * 10u + (u32)(*d++ - '0');
+                if (*d == ']') {
+                    o += (size_t)sprintf(out + o, "%s%u", pfx, idx);
+                    q = d + 1; continue;
+                }
+            }
+        }
+        out[o++] = *q++;
+    }
+    out[o] = 0;
+    if (do_fp) {
+        __atomic_add_fetch(&s_unarray_fp, 1u, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s_unarray_regs, (u32)(__builtin_popcountll(fp_rmask) + __builtin_popcountll(fp_hmask)), __ATOMIC_RELAXED);
+    }
+    if (do_vv || do_vro || do_vcc) {
+        __atomic_add_fetch(&s_unarray_vp, 1u, __ATOMIC_RELAXED);
+        const u32 nreg = (u32)((do_vro ? __builtin_popcount(vp_rmask) + __builtin_popcount(vp_omask) : 0) +
+                               (do_vv ? __builtin_popcount(vp_vmask) : 0) +
+                               (do_vcc ? __builtin_popcount(vp_ccmask) : 0));
+        __atomic_add_fetch(&s_unarray_regs, nreg, __ATOMIC_RELAXED);
+    }
+    return out;
+#else
+    static const char tdecl_unused = 0; (void)tdecl_unused;
     if (!hlsl || (!strstr(hlsl, tdecl) && !strstr(hlsl, sdecl))) return NULL;
     const size_t len = strlen(hlsl);
     char* out = (char*)malloc(len + 4096);
@@ -2374,6 +2580,7 @@ static char* vk_hlsl_unarray(const char* hlsl)
     }
     out[o] = 0;
     return out;
+#endif
 }
 
 static int vk_sc_hlsl_to_spirv_raw(const char* hlsl, int stage, u32* words, u32 max_words,
@@ -2690,6 +2897,36 @@ static void vk_android_purge_heap(void)
     mallopt(M_PURGE, 0);
 #endif
 }
+static void vk_android_statm_kb(long* out_vsz_kb, long* out_rss_kb)
+{
+    static long pg_kb = 0;
+    if (!pg_kb) { long p = sysconf(_SC_PAGESIZE); pg_kb = p > 0 ? (p >> 10) : 4; }
+    long vsz = 0, rss = 0;
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (f) {
+        unsigned long long s = 0, r = 0;
+        if (fscanf(f, "%llu %llu", &s, &r) == 2) {
+            vsz = (long)(s * (unsigned long long)pg_kb);
+            rss = (long)(r * (unsigned long long)pg_kb);
+        }
+        fclose(f);
+    }
+    if (out_vsz_kb) *out_vsz_kb = vsz;
+    if (out_rss_kb) *out_rss_kb = rss;
+}
+static void vk_android_log_pipe(const char* who, u64 dt_ns, long vsz0, long rss0, VkResult r)
+{
+    long vsz1 = 0, rss1 = 0;
+    vk_android_statm_kb(&vsz1, &rss1);
+    const long dvsz = vsz1 - vsz0, drss = rss1 - rss0;
+    static u32 s_plog_n;
+    const u32 n = __atomic_add_fetch(&s_plog_n, 1u, __ATOMIC_RELAXED);
+    if (dt_ns >= 50000000ull || dvsz >= 4096 || dvsz <= -4096 || r != VK_SUCCESS || (n % 25u) == 0u) {
+        fprintf(stderr, "[kzpipe] #%u(%s) %.1fms dVsz=%+ldkB dRss=%+ldkB Vsz=%ldMB Rss=%ldMB rc=%d\n",
+                n, who, (double)dt_ns / 1e6, dvsz, drss, vsz1 >> 10, rss1 >> 10, (int)r);
+        fflush(stderr);
+    }
+}
 #define VK_SMOD_TAB 4096u
 static struct { vk_sc_key k; VkShaderModule mod; } s_smod_tab[VK_SMOD_TAB];
 static u32 s_smod_cnt;
@@ -2751,6 +2988,10 @@ static void vk_sc_save_pipelines(u32 why)
     size_t n = 0;
     u8* data = NULL;
     VkResult pr = VK_ERROR_UNKNOWN;
+#ifdef __ANDROID__
+    long vsz0 = 0, rss0 = 0;
+    vk_android_statm_kb(&vsz0, &rss0);
+#endif
     vk_sc_pc_lock();
     if (pvkGetPipelineCacheData(s_vk.device, s_sc.pc, &n, NULL) == VK_SUCCESS && n) {
         data = (u8*)malloc(n);
@@ -2779,6 +3020,11 @@ static void vk_sc_save_pipelines(u32 why)
     free(data);
 #ifdef __ANDROID__
     vk_android_purge_heap();
+    long vsz1 = 0, rss1 = 0;
+    vk_android_statm_kb(&vsz1, &rss1);
+    fprintf(stderr, "[kzpipe] save(why=%u): %zuKB in %.1fms dVsz=%+ldkB Vsz=%ldMB Rss=%ldMB\n",
+            why, n >> 10, (double)(ps3_ft_now() - t0) / 1e6, vsz1 - vsz0, vsz1 >> 10, rss1 >> 10);
+    fflush(stderr);
 #endif
     const u64 t1 = ps3_ft_now();
     s_sc.save_ns += t1 - t0;
@@ -2891,10 +3137,17 @@ static VkResult vk_sc_create_pipeline(const VkGraphicsPipelineCreateInfo* gci,
 {
     const u64 t0 = ps3_ft_now();
     vk_pipe_test_cold();
+#ifdef __ANDROID__
+    long vsz0 = 0, rss0 = 0;
+    vk_android_statm_kb(&vsz0, &rss0);
+#endif
     vk_sc_pc_lock();
     const VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_sc.pc, 1, gci, NULL, out);
     vk_sc_pc_unlock();
     const u64 t1 = ps3_ft_now();
+#ifdef __ANDROID__
+    vk_android_log_pipe("main", t1 - t0, vsz0, rss0, r);
+#endif
     if (PS3_FT_ON()) ps3_ft_span(PS3_FT_COMPILE, 3, r == VK_SUCCESS ? 1u : 0u, site, t0, t1);
     s_sc.pipes++;
     s_sc.pipe_ns += t1 - t0;
@@ -5038,7 +5291,7 @@ static void vk_trim_memory_check(void)
 {
     const int lvl = __atomic_exchange_n(&s_vk_trim_level, 0, __ATOMIC_ACQ_REL);
     if (!lvl || !s_vk.device) return;
-    s_vk_cmd_release = 1;
+    __atomic_store_n(&s_vk_cmd_release, 1, __ATOMIC_RELEASE);
     vk_tq_sync();
     vk_batch_flush();
     vk_fif_wait_other();
@@ -10921,6 +11174,52 @@ void rsx_vulkan_android_mem_stats(unsigned* out_gpu_mb, unsigned* out_peak_mb,
     if (out_pipes) *out_pipes = pipes;
     if (out_tex_entries) *out_tex_entries = nt;
     if (out_tex_mb) *out_tex_mb = (unsigned)(tb >> 20);
+}
+void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    if (s_vram.dl_heap >= 0) {
+        out->gpu_mb = (unsigned)(s_vram.heap_bytes[s_vram.dl_heap] >> 20);
+        out->peak_mb = (unsigned)(s_vram.peak_dl >> 20);
+    }
+    out->vram_allocs = s_vram.n;
+    out->vram_fails = s_vram.fails;
+    out->vram_lost = s_vram.lost;
+    out->ts_blocks = s_ts.nblocks;
+    out->ts_live = s_ts.live;
+    out->vb_chunks = s_vb.nchunks;
+    out->vb_live = s_vb.live;
+    out->vb_mb = (unsigned)(s_vb.live_bytes >> 20);
+    out->arenas_mb = (unsigned)((s_batch.varena.size + s_batch.iarena.size +
+                                 s_batch.uarena.size + s_batch.sarena.size +
+                                 s_batch.garena.size) >> 20);
+    out->pipes_main = (unsigned)__atomic_load_n(&s_sc.pipes, __ATOMIC_RELAXED);
+    out->pipes_bg = (unsigned)__atomic_load_n(&s_pa.bg_pipes, __ATOMIC_RELAXED);
+    out->smod_cnt = __atomic_load_n(&s_smod_cnt, __ATOMIC_RELAXED);
+    out->scm_kb = (unsigned)(s_scm.bytes >> 10);
+    out->fb_count = s_e2.fb_count;
+    unsigned nt = 0, vcn = 0, icn = 0;
+    unsigned long long tb = 0, td = 0, tdb = 0, vcb = 0, icb = 0;
+    rsx_draw_engine_tex_stats(&nt, &tb);
+    rsx_draw_engine_tex_dropped(&td, &tdb);
+    rsx_draw_engine_cache_stats(&vcn, &vcb, &icn, &icb);
+    out->tex_entries = nt;
+    out->tex_mb = (unsigned)(tb >> 20);
+    out->tex_dropped = td;
+    out->vc_entries = vcn;
+    out->vc_mb = (unsigned)(vcb >> 20);
+    out->ic_entries = icn;
+    out->ic_mb = (unsigned)(icb >> 20);
+    out->flushes = s_batch.flushes;
+    out->draws = s_batch.flushed_draws;
+    out->dsets = s_batch.dsets;
+    out->dead_img = s_batch.n_dead_img;
+    out->dead_fb = s_batch.n_dead_fb;
+    out->dead_vb = s_batch.n_dead_vb;
+    out->scalar_fp = __atomic_load_n(&s_unarray_fp, __ATOMIC_RELAXED);
+    out->scalar_vp = __atomic_load_n(&s_unarray_vp, __ATOMIC_RELAXED);
+    out->scalar_regs = __atomic_load_n(&s_unarray_regs, __ATOMIC_RELAXED);
 }
 #endif
 

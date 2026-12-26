@@ -101,6 +101,22 @@ int  rsx_vulkan_trim_pending(void);
 void rsx_vulkan_android_mem_stats(unsigned* out_gpu_mb, unsigned* out_peak_mb,
                                   unsigned* out_pipes, unsigned* out_tex_entries,
                                   unsigned* out_tex_mb);
+typedef struct rsx_vk_android_stats {
+    unsigned gpu_mb, peak_mb;
+    unsigned vram_allocs, vram_fails, vram_lost;
+    unsigned ts_blocks, ts_live;
+    unsigned vb_chunks, vb_live, vb_mb;
+    unsigned arenas_mb;
+    unsigned pipes_main, pipes_bg, smod_cnt;
+    unsigned scm_kb, fb_count;
+    unsigned tex_entries, tex_mb;
+    unsigned long long tex_dropped;
+    unsigned vc_entries, vc_mb, ic_entries, ic_mb;
+    unsigned long long flushes, draws;
+    unsigned dsets, dead_img, dead_fb, dead_vb;
+    unsigned scalar_fp, scalar_vp, scalar_regs;
+} rsx_vk_android_stats;
+void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out);
 
 #ifdef __cplusplus
 }

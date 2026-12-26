@@ -3185,6 +3185,14 @@ static u64 s_ic_bytes;
 static u64 ds_ic_hit, ds_ic_miss, ds_ic_new, ds_ic_hashed;
 static u32 s_vc_used;
 static u64 s_vc_bytes;
+void rsx_draw_engine_cache_stats(unsigned* vc_entries, unsigned long long* vc_bytes,
+                                 unsigned* ic_entries, unsigned long long* ic_bytes)
+{
+    if (vc_entries) *vc_entries = s_vc_used;
+    if (vc_bytes) *vc_bytes = s_vc_bytes;
+    if (ic_entries) *ic_entries = s_ic_used;
+    if (ic_bytes) *ic_bytes = s_ic_bytes;
+}
 static int eng_ds_enabled(void);
 static u64 eng_ds_now(void);
 

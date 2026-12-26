@@ -608,9 +608,22 @@ extern "C" void kz_watch_arm_main(void)
 
 extern "C" unsigned kz_coh_expire(int age_s);
 extern "C" void rsx_vulkan_request_trim_memory(int level);
-extern "C" void rsx_vulkan_android_mem_stats(unsigned* out_gpu_mb, unsigned* out_peak_mb,
-                                             unsigned* out_pipes, unsigned* out_tex_entries,
-                                             unsigned* out_tex_mb);
+struct rsx_vk_android_stats {
+    unsigned gpu_mb, peak_mb;
+    unsigned vram_allocs, vram_fails, vram_lost;
+    unsigned ts_blocks, ts_live;
+    unsigned vb_chunks, vb_live, vb_mb;
+    unsigned arenas_mb;
+    unsigned pipes_main, pipes_bg, smod_cnt;
+    unsigned scm_kb, fb_count;
+    unsigned tex_entries, tex_mb;
+    unsigned long long tex_dropped;
+    unsigned vc_entries, vc_mb, ic_entries, ic_mb;
+    unsigned long long flushes, draws;
+    unsigned dsets, dead_img, dead_fb, dead_vb;
+    unsigned scalar_fp, scalar_vp, scalar_regs;
+};
+extern "C" void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out);
 
 static void kz_android_purge_heap(int aggressive)
 {
@@ -624,52 +637,233 @@ static void kz_android_purge_heap(int aggressive)
 #endif
 }
 
-static void kz_android_read_meminfo(long* out_avail_kb, long* out_swap_free_kb)
+struct kz_meminfo {
+    long total_kb, free_kb, avail_kb, cached_kb, sunreclaim_kb, slab_kb;
+    long pagetables_kb, shmem_kb, swap_total_kb, swap_free_kb, cma_free_kb;
+    char vendor[192];
+};
+
+static void kz_android_read_meminfo_full(kz_meminfo* out)
 {
-    long avail = -1, swap_free = -1;
+    memset(out, 0, sizeof *out);
+    out->total_kb = out->free_kb = out->avail_kb = out->cached_kb = -1;
+    out->sunreclaim_kb = out->slab_kb = out->pagetables_kb = -1;
+    out->shmem_kb = out->swap_total_kb = out->swap_free_kb = out->cma_free_kb = -1;
+    size_t vlen = 0;
     if (FILE* mf = fopen("/proc/meminfo", "r")) {
-        char line[160];
+        char line[192];
         while (fgets(line, sizeof line, mf)) {
-            if (!strncmp(line, "MemAvailable:", 13)) sscanf(line + 13, "%ld", &avail);
-            else if (!strncmp(line, "SwapFree:", 9)) sscanf(line + 9, "%ld", &swap_free);
-            if (avail >= 0 && swap_free >= 0) break;
+            char key[64];
+            long val = 0;
+            if (sscanf(line, "%63[^:]: %ld", key, &val) != 2) continue;
+            if (!strcmp(key, "MemTotal")) out->total_kb = val;
+            else if (!strcmp(key, "MemFree")) out->free_kb = val;
+            else if (!strcmp(key, "MemAvailable")) out->avail_kb = val;
+            else if (!strcmp(key, "Cached")) out->cached_kb = val;
+            else if (!strcmp(key, "SUnreclaim")) out->sunreclaim_kb = val;
+            else if (!strcmp(key, "Slab")) out->slab_kb = val;
+            else if (!strcmp(key, "PageTables")) out->pagetables_kb = val;
+            else if (!strcmp(key, "Shmem")) out->shmem_kb = val;
+            else if (!strcmp(key, "SwapTotal")) out->swap_total_kb = val;
+            else if (!strcmp(key, "SwapFree")) out->swap_free_kb = val;
+            else if (!strcmp(key, "CmaFree")) out->cma_free_kb = val;
+            else if (val > 0 && (!strncmp(key, "Kgsl", 4) || !strncmp(key, "Gpu", 3) ||
+                                 !strncmp(key, "Ion", 3) || !strncmp(key, "Dma", 3) ||
+                                 !strncmp(key, "Rbin", 4))) {
+                if (vlen + 48 < sizeof out->vendor) {
+                    int w = snprintf(out->vendor + vlen, sizeof out->vendor - vlen,
+                                     "%s%s=%ldMB", vlen ? " " : "", key, val >> 10);
+                    if (w > 0) vlen += (size_t)w;
+                }
+            }
         }
         fclose(mf);
     }
-    if (out_avail_kb) *out_avail_kb = avail;
-    if (out_swap_free_kb) *out_swap_free_kb = swap_free;
 }
 
-static void kz_android_log_mem(unsigned elapsed, const char* tag, long avail_kb, long swap_free_kb)
+static long kz_android_read_vsz_kb(void)
 {
-    char rss[32] = "?", hwm[32] = "?", swp[32] = "?", vsz[32] = "?", thr[16] = "?";
+    static long pg_kb = 0;
+    if (!pg_kb) { long p = sysconf(_SC_PAGESIZE); pg_kb = p > 0 ? (p >> 10) : 4; }
+    long vsz = -1;
+    if (FILE* f = fopen("/proc/self/statm", "r")) {
+        unsigned long long s = 0;
+        if (fscanf(f, "%llu", &s) == 1) vsz = (long)(s * (unsigned long long)pg_kb);
+        fclose(f);
+    }
+    return vsz;
+}
+
+static void kz_android_log_mem(unsigned elapsed, const char* tag, const kz_meminfo& mi,
+                               long* io_last_vsz_kb, long* io_last_avail_kb)
+{
+    long rss_kb = -1, anon_kb = -1, file_kb = -1, shm_kb = -1;
+    long hwm_kb = -1, swp_kb = -1, vsz_kb = -1, pte_kb = -1;
+    char thr[16] = "?";
     if (FILE* sf = fopen("/proc/self/status", "r")) {
-        char line[160];
+        char line[192];
         while (fgets(line, sizeof line, sf)) {
-            if (!strncmp(line, "VmRSS:", 6)) sscanf(line + 6, "%31s", rss);
-            else if (!strncmp(line, "VmHWM:", 6)) sscanf(line + 6, "%31s", hwm);
-            else if (!strncmp(line, "VmSwap:", 7)) sscanf(line + 7, "%31s", swp);
-            else if (!strncmp(line, "VmSize:", 7)) sscanf(line + 7, "%31s", vsz);
+            if (!strncmp(line, "VmRSS:", 6)) sscanf(line + 6, "%ld", &rss_kb);
+            else if (!strncmp(line, "RssAnon:", 8)) sscanf(line + 8, "%ld", &anon_kb);
+            else if (!strncmp(line, "RssFile:", 8)) sscanf(line + 8, "%ld", &file_kb);
+            else if (!strncmp(line, "RssShmem:", 9)) sscanf(line + 9, "%ld", &shm_kb);
+            else if (!strncmp(line, "VmHWM:", 6)) sscanf(line + 6, "%ld", &hwm_kb);
+            else if (!strncmp(line, "VmSwap:", 7)) sscanf(line + 7, "%ld", &swp_kb);
+            else if (!strncmp(line, "VmSize:", 7)) sscanf(line + 7, "%ld", &vsz_kb);
+            else if (!strncmp(line, "VmPTE:", 6)) sscanf(line + 6, "%ld", &pte_kb);
             else if (!strncmp(line, "Threads:", 8)) sscanf(line + 8, "%15s", thr);
         }
         fclose(sf);
     }
-    char kgsl[32] = "?";
-    char kpath[128];
-    snprintf(kpath, sizeof kpath, "/sys/class/kgsl/kgsl-3d0/proc/%d/gpumem_mapped", (int)getpid());
-    if (FILE* kf = fopen(kpath, "r")) {
-        unsigned long long bytes = 0;
-        if (fscanf(kf, "%llu", &bytes) == 1)
-            snprintf(kgsl, sizeof kgsl, "%lluMB", bytes >> 20);
-        fclose(kf);
+    long pss_kb = -1, pd_kb = -1, swppss_kb = -1;
+    if (FILE* rf = fopen("/proc/self/smaps_rollup", "r")) {
+        char line[192];
+        while (fgets(line, sizeof line, rf)) {
+            if (!strncmp(line, "Pss:", 4)) sscanf(line + 4, "%ld", &pss_kb);
+            else if (!strncmp(line, "Private_Dirty:", 14)) sscanf(line + 14, "%ld", &pd_kb);
+            else if (!strncmp(line, "SwapPss:", 8)) sscanf(line + 8, "%ld", &swppss_kb);
+        }
+        fclose(rf);
     }
-    unsigned gpu_mb = 0, peak_mb = 0, pipes = 0, tex_n = 0, tex_mb = 0;
-    rsx_vulkan_android_mem_stats(&gpu_mb, &peak_mb, &pipes, &tex_n, &tex_mb);
+    const struct mallinfo2 m = mallinfo2();
+    long dvsz_mb = 0, davail_mb = 0;
+    if (io_last_vsz_kb) {
+        if (*io_last_vsz_kb >= 0 && vsz_kb >= 0) dvsz_mb = (vsz_kb - *io_last_vsz_kb) >> 10;
+        if (vsz_kb >= 0) *io_last_vsz_kb = vsz_kb;
+    }
+    if (io_last_avail_kb) {
+        if (*io_last_avail_kb >= 0 && mi.avail_kb >= 0) davail_mb = (mi.avail_kb - *io_last_avail_kb) >> 10;
+        if (mi.avail_kb >= 0) *io_last_avail_kb = mi.avail_kb;
+    }
+    char pss_s[24] = "?", pd_s[24] = "?", swppss_s[24] = "?";
+    if (pss_kb >= 0) snprintf(pss_s, sizeof pss_s, "%ld", pss_kb >> 10);
+    if (pd_kb >= 0) snprintf(pd_s, sizeof pd_s, "%ld", pd_kb >> 10);
+    if (swppss_kb >= 0) snprintf(swppss_s, sizeof swppss_s, "%ld", swppss_kb >> 10);
+
+    rsx_vk_android_stats vk;
+    rsx_vulkan_android_mem_stats_ex(&vk);
     fprintf(stderr,
-            "[kzmem] %u s (%s) VmRSS=%skB VmHWM=%skB VmSwap=%skB VmSize=%skB Thr=%s "
-            "MemAvail=%ldkB SwapFree=%ldkB GPU=%uMB(peak=%uMB) kgsl=%s pipes=%u tex=%u(%uMB)\n",
-            elapsed, tag, rss, hwm, swp, vsz, thr,
-            avail_kb, swap_free_kb, gpu_mb, peak_mb, kgsl, pipes, tex_n, tex_mb);
+            "[kzmem] %us (%s) RSS=%ldMB(a=%ld f=%ld s=%ld pss=%s pd=%s) HWM=%ldMB "
+            "Swp=%ldMB(pss=%s) Vsz=%ldMB(d=%+ldMB) PTE=%ldkB Thr=%s mal=%llu/%llu/%lluMB | "
+            "Avail=%ldMB(d=%+ldMB) Free=%ldMB Cach=%ldMB SUnr=%ldMB SwpFree=%ldMB %s\n",
+            elapsed, tag,
+            rss_kb >= 0 ? (rss_kb >> 10) : -1,
+            anon_kb >= 0 ? (anon_kb >> 10) : -1,
+            file_kb >= 0 ? (file_kb >> 10) : -1,
+            shm_kb >= 0 ? (shm_kb >> 10) : -1,
+            pss_s, pd_s,
+            hwm_kb >= 0 ? (hwm_kb >> 10) : -1,
+            swp_kb >= 0 ? (swp_kb >> 10) : -1, swppss_s,
+            vsz_kb >= 0 ? (vsz_kb >> 10) : -1, dvsz_mb,
+            pte_kb, thr,
+            (unsigned long long)(m.uordblks >> 20),
+            (unsigned long long)(m.hblkhd >> 20),
+            (unsigned long long)(m.fordblks >> 20),
+            mi.avail_kb >= 0 ? (mi.avail_kb >> 10) : -1, davail_mb,
+            mi.free_kb >= 0 ? (mi.free_kb >> 10) : -1,
+            mi.cached_kb >= 0 ? (mi.cached_kb >> 10) : -1,
+            mi.sunreclaim_kb >= 0 ? (mi.sunreclaim_kb >> 10) : -1,
+            mi.swap_free_kb >= 0 ? (mi.swap_free_kb >> 10) : -1,
+            mi.vendor);
+    fprintf(stderr,
+            "[kzvk] %us GPU=%uMB(pk=%uMB n=%u f=%u l=%u) ts=%uMB(%u) vb=%uMB(%uchk,%u) "
+            "ar=%uMB pipes=%u+%u(smod=%u,sc=%u+%u/%u) scm=%uKB fb=%u tex=%u(%uMB,drp=%llu) "
+            "vc=%u(%uMB) ic=%u(%uMB) fl=%llu dr=%llu ds=%u dead=%u/%u/%u\n",
+            elapsed, vk.gpu_mb, vk.peak_mb, vk.vram_allocs, vk.vram_fails, vk.vram_lost,
+            vk.ts_blocks * 2u, vk.ts_live, vk.vb_mb, vk.vb_chunks, vk.vb_live,
+            vk.arenas_mb, vk.pipes_main, vk.pipes_bg, vk.smod_cnt,
+            vk.scalar_fp, vk.scalar_vp, vk.scalar_regs, vk.scm_kb, vk.fb_count,
+            vk.tex_entries, vk.tex_mb, vk.tex_dropped,
+            vk.vc_entries, vk.vc_mb, vk.ic_entries, vk.ic_mb,
+            vk.flushes, vk.draws, vk.dsets, vk.dead_img, vk.dead_fb, vk.dead_vb);
+    fflush(stderr);
+}
+
+static void kz_android_log_maps(unsigned elapsed, const char* tag)
+{
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    unsigned long long c_kgsl = 0, c_dma = 0, c_scudo = 0, c_dalvik = 0;
+    unsigned long long c_dev = 0, c_file = 0, c_arw = 0, c_anone = 0;
+    unsigned n_kgsl = 0, n_dma = 0, n_scudo = 0, n_dalvik = 0;
+    unsigned n_dev = 0, n_file = 0, n_arw = 0, n_anone = 0;
+    struct bucket { char name[44]; unsigned long long bytes; unsigned count; };
+    bucket b[64];
+    int nb = 0;
+    memset(b, 0, sizeof b);
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[16] = "";
+        if (sscanf(line, "%llx-%llx %15s", &lo, &hi, perms) != 3 || hi <= lo) continue;
+        const unsigned long long sz = hi - lo;
+        const char* p = line;
+        for (int col = 0; col < 5 && *p; col++) {
+            while (*p && *p != ' ' && *p != '\t') p++;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        char path[256];
+        size_t plen = 0;
+        while (*p && *p != '\n' && *p != '\r' && plen + 1 < sizeof path) path[plen++] = *p++;
+        while (plen > 0 && (path[plen - 1] == ' ' || path[plen - 1] == '\t')) plen--;
+        path[plen] = 0;
+
+        if (strstr(path, "kgsl")) { c_kgsl += sz; n_kgsl++; }
+        else if (strstr(path, "dmabuf") || strstr(path, "ion")) { c_dma += sz; n_dma++; }
+        else if (strstr(path, "scudo")) { c_scudo += sz; n_scudo++; }
+        else if (strstr(path, "dalvik") || strstr(path, "art")) { c_dalvik += sz; n_dalvik++; }
+        else if (!strncmp(path, "/dev/", 5)) { c_dev += sz; n_dev++; }
+        else if (path[0] == '/' || path[0] == '[') { c_file += sz; n_file++; }
+        else if (perms[0] == 'r' || perms[1] == 'w') { c_arw += sz; n_arw++; }
+        else if (!strncmp(perms, "---", 3)) { c_anone += sz; n_anone++; }
+
+        const char* lbl = path;
+        if (!path[0]) {
+            if (perms[0] == 'r' || perms[1] == 'w') lbl = "(anon-rw)";
+            else if (!strncmp(perms, "---", 3)) lbl = "(anon-none)";
+            else lbl = "(anon-other)";
+        } else if (strlen(path) > 40) {
+            lbl = path + strlen(path) - 40;
+        }
+        int idx = -1;
+        for (int i = 0; i < nb; i++) {
+            if (!strcmp(b[i].name, lbl)) { idx = i; break; }
+        }
+        if (idx < 0 && nb < 64) {
+            idx = nb++;
+            snprintf(b[idx].name, sizeof b[idx].name, "%s", lbl);
+        }
+        if (idx >= 0) {
+            b[idx].bytes += sz;
+            b[idx].count++;
+        }
+    }
+    fclose(f);
+    fprintf(stderr,
+            "[kzmaps] %us (%s) kgsl=%lluMB(%u) dmabuf=%lluMB(%u) scudo=%lluMB(%u) "
+            "dalvik=%lluMB(%u) dev=%lluMB(%u) file=%lluMB(%u) anon_rw=%lluMB(%u) anon_none=%lluMB(%u)\n",
+            elapsed, tag,
+            c_kgsl >> 20, n_kgsl, c_dma >> 20, n_dma, c_scudo >> 20, n_scudo,
+            c_dalvik >> 20, n_dalvik, c_dev >> 20, n_dev, c_file >> 20, n_file,
+            c_arw >> 20, n_arw, c_anone >> 20, n_anone);
+    int used[64] = {0};
+    char top[512];
+    size_t tlen = 0;
+    for (int k = 0; k < 8; k++) {
+        int best = -1;
+        for (int i = 0; i < nb; i++) {
+            if (used[i] || b[i].bytes < (8ull << 20)) continue;
+            if (best < 0 || b[i].bytes > b[best].bytes) best = i;
+        }
+        if (best < 0) break;
+        used[best] = 1;
+        if (tlen + 64 >= sizeof top) break;
+        int w = snprintf(top + tlen, sizeof top - tlen, "%s%s=%lluMB(%u)",
+                         tlen ? " " : "", b[best].name, b[best].bytes >> 20, b[best].count);
+        if (w > 0) tlen += (size_t)w;
+    }
+    if (tlen) fprintf(stderr, "[kzmaps-top] %us %s\n", elapsed, top);
+    fflush(stderr);
 }
 
 static void* kz_android_watchdog_thread(void*)
@@ -683,17 +877,18 @@ static void* kz_android_watchdog_thread(void*)
     unsigned last_flips = cellGcm_flip_request_count();
     unsigned same_secs = 0;
     unsigned elapsed = 0;
-    unsigned last_trim_crit = 0;
-    unsigned last_trim_warn = 0;
-    unsigned last_crit_log = 0;
+    unsigned last_trim_crit = 0, last_trim_warn = 0;
+    unsigned last_crit_log = 0, last_warn_log = 0;
+    unsigned last_spike_log = 0, last_maps_log = 0;
+    long last_vsz_kb = -1, last_avail_kb = -1;
     int stall_dumped = 0;
     int snap_done = 0;
     int dumps = 0;
 
     for (;;) {
-        sleep(2);
-        elapsed += 2;
-        if (expire) {
+        sleep(1);
+        elapsed += 1;
+        if (expire && (elapsed & 1u) == 0u) {
             const unsigned n = kz_coh_expire(3);
             total_expired += n;
             if (n && total_expired <= 2000)
@@ -705,43 +900,78 @@ static void* kz_android_watchdog_thread(void*)
             same_secs = 0;
             stall_dumped = 0;
         } else {
-            same_secs += 2;
+            same_secs += 1;
         }
-        long avail_kb = -1, swap_free_kb = -1;
-        kz_android_read_meminfo(&avail_kb, &swap_free_kb);
-        if (avail_kb > 0 && (avail_kb < 450000 || (swap_free_kb >= 0 && swap_free_kb < 131072))) {
+        kz_meminfo mi;
+        kz_android_read_meminfo_full(&mi);
+        const long cur_vsz_kb = kz_android_read_vsz_kb();
+        int logged_mem = 0;
+
+        if (mi.avail_kb > 0 && (mi.avail_kb < 650000 || (mi.swap_free_kb >= 0 && mi.swap_free_kb < 262144))) {
             if (!last_trim_crit || elapsed - last_trim_crit >= 2) {
                 last_trim_crit = elapsed;
                 rsx_vulkan_request_trim_memory(15);
                 kz_android_purge_heap(1);
             }
-            if (!last_crit_log || elapsed - last_crit_log >= 4) {
+            if (!last_crit_log || elapsed - last_crit_log >= 2) {
                 last_crit_log = elapsed;
-                kz_android_log_mem(elapsed, "low-critical", avail_kb, swap_free_kb);
+                kz_android_log_mem(elapsed, "low-crit", mi, &last_vsz_kb, &last_avail_kb);
+                logged_mem = 1;
+                if (!last_maps_log || elapsed - last_maps_log >= 2) {
+                    last_maps_log = elapsed;
+                    kz_android_log_maps(elapsed, "low-crit");
+                }
             }
-        } else if (avail_kb > 0 && avail_kb < 700000) {
-            if (!last_trim_warn || elapsed - last_trim_warn >= 4) {
+        } else if (mi.avail_kb > 0 && mi.avail_kb < 900000) {
+            if (!last_trim_warn || elapsed - last_trim_warn >= 3) {
                 last_trim_warn = elapsed;
                 rsx_vulkan_request_trim_memory(10);
                 kz_android_purge_heap(0);
             }
+            if (!last_warn_log || elapsed - last_warn_log >= 3) {
+                last_warn_log = elapsed;
+                kz_android_log_mem(elapsed, "low-warn", mi, &last_vsz_kb, &last_avail_kb);
+                logged_mem = 1;
+            }
         }
-        if (elapsed % 10 == 0) {
-            kz_android_log_mem(elapsed, "periodic", avail_kb, swap_free_kb);
+
+        const int vsz_spike = (last_vsz_kb >= 0 && cur_vsz_kb >= 0 && cur_vsz_kb - last_vsz_kb >= 65536);
+        const int avail_spike = (last_avail_kb >= 0 && mi.avail_kb >= 0 && last_avail_kb - mi.avail_kb >= 153600);
+        if (!logged_mem && (vsz_spike || avail_spike) && (!last_spike_log || elapsed - last_spike_log >= 1)) {
+            last_spike_log = elapsed;
+            kz_android_log_mem(elapsed, "spike", mi, &last_vsz_kb, &last_avail_kb);
+            logged_mem = 1;
+            if (!last_maps_log || elapsed - last_maps_log >= 2) {
+                last_maps_log = elapsed;
+                kz_android_log_maps(elapsed, "spike");
+            }
+        }
+
+        if (!logged_mem && (elapsed % 10 == 0)) {
+            kz_android_log_mem(elapsed, "periodic", mi, &last_vsz_kb, &last_avail_kb);
+            logged_mem = 1;
+        }
+        if ((elapsed == 10 || elapsed == 80) && (!last_maps_log || elapsed - last_maps_log >= 2)) {
+            last_maps_log = elapsed;
+            kz_android_log_maps(elapsed, "periodic");
         }
         if (dumps < 8 && !snap_done && elapsed == 24) {
             snap_done = 1;
             dumps++;
             fprintf(stderr, "[kzdump] snapshot at %u s (flips=%u)\n", elapsed, flips);
-            kz_android_log_mem(elapsed, "snapshot", avail_kb, swap_free_kb);
+            if (!logged_mem) kz_android_log_mem(elapsed, "snapshot", mi, &last_vsz_kb, &last_avail_kb);
+            kz_android_log_maps(elapsed, "snapshot");
             kz_dump_thread(nullptr);
         } else if (dumps < 8 && elapsed >= 12 && same_secs >= 6 && !stall_dumped) {
             stall_dumped = 1;
             dumps++;
             fprintf(stderr, "[kzdump] stall detected (flips=%u unchanged for %us)\n", flips, same_secs);
-            kz_android_log_mem(elapsed, "stall", avail_kb, swap_free_kb);
+            if (!logged_mem) kz_android_log_mem(elapsed, "stall", mi, &last_vsz_kb, &last_avail_kb);
+            kz_android_log_maps(elapsed, "stall");
             kz_dump_thread(nullptr);
         }
+        if (last_vsz_kb < 0 && cur_vsz_kb >= 0) last_vsz_kb = cur_vsz_kb;
+        if (last_avail_kb < 0 && mi.avail_kb >= 0) last_avail_kb = mi.avail_kb;
     }
     return nullptr;
 }
