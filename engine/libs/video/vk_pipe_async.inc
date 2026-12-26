@@ -609,7 +609,9 @@ static VkResult vk_pa_create_bg(const VkGraphicsPipelineCreateInfo* gci, VkPipel
 {
     const u64 t0 = ps3_ft_now();
     vk_pipe_test_cold();                       /* (perf60) test aid */
+    vk_sc_pc_lock();
     const VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_sc.pc, 1, gci, NULL, out);
+    vk_sc_pc_unlock();
     const u64 d = ps3_ft_now() - t0;
     __atomic_add_fetch(&s_pa.bg_pipes, 1ull, __ATOMIC_RELAXED);
     __atomic_add_fetch(&s_pa.bg_pipe_ns, d, __ATOMIC_RELAXED);

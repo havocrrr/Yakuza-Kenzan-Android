@@ -1,5 +1,7 @@
 package com.kenzanrecomp.android;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -17,6 +19,7 @@ import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
 public final class DriveLogSync {
@@ -74,6 +77,93 @@ public final class DriveLogSync {
                 .apply();
     }
 
+    private static String exitReasonName(int reason) {
+        if (Build.VERSION.SDK_INT < 30) return String.valueOf(reason);
+        switch (reason) {
+            case ApplicationExitInfo.REASON_EXIT_SELF: return "EXIT_SELF";
+            case ApplicationExitInfo.REASON_SIGNALED: return "SIGNALED";
+            case ApplicationExitInfo.REASON_LOW_MEMORY: return "LOW_MEMORY";
+            case ApplicationExitInfo.REASON_CRASH: return "CRASH";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE: return "CRASH_NATIVE";
+            case ApplicationExitInfo.REASON_ANR: return "ANR";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "INIT_FAILURE";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE: return "PERMISSION_CHANGE";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "EXCESSIVE_RESOURCE_USAGE";
+            case ApplicationExitInfo.REASON_USER_REQUESTED: return "USER_REQUESTED";
+            case ApplicationExitInfo.REASON_USER_STOPPED: return "USER_STOPPED";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED: return "DEPENDENCY_DIED";
+            case ApplicationExitInfo.REASON_OTHER: return "OTHER";
+            case ApplicationExitInfo.REASON_UNKNOWN: return "UNKNOWN";
+            default: return "REASON_" + reason;
+        }
+    }
+
+    private static boolean isPrintableText(byte[] data, int len) {
+        if (len <= 0) return false;
+        int check = Math.min(len, 256);
+        int bad = 0;
+        for (int i = 0; i < check; i++) {
+            int b = data[i] & 0xFF;
+            if (b == '\n' || b == '\r' || b == '\t' || (b >= 0x20 && b <= 0x7E)) {
+                continue;
+            }
+            if (b >= 0x80) continue;
+            bad++;
+        }
+        return bad == 0;
+    }
+
+    private static void appendExitHistory(OutputStream os, Context ctx) {
+        if (Build.VERSION.SDK_INT < 30) return;
+        try {
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return;
+            List<ApplicationExitInfo> list = am.getHistoricalProcessExitReasons(ctx.getPackageName(), 0, 5);
+            StringBuilder sb = new StringBuilder();
+            sb.append("=== Android Process Exit History ===\n");
+            if (list == null || list.isEmpty()) {
+                sb.append("(none)\n\n");
+            } else {
+                SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.US);
+                for (ApplicationExitInfo info : list) {
+                    sb.append(df.format(new Date(info.getTimestamp())))
+                            .append(" pid=").append(info.getPid())
+                            .append(" reason=").append(exitReasonName(info.getReason()))
+                            .append(" status=").append(info.getStatus())
+                            .append(" pss=").append(info.getPss() / 1024L).append("MB")
+                            .append(" rss=").append(info.getRss() / 1024L).append("MB");
+                    String desc = info.getDescription();
+                    if (desc != null && !desc.isEmpty()) {
+                        sb.append(" desc=").append(desc.replace('\n', ' '));
+                    }
+                    sb.append('\n');
+                    try (InputStream tin = info.getTraceInputStream()) {
+                        if (tin != null) {
+                            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                            byte[] buf = new byte[4096];
+                            int total = 0;
+                            int r;
+                            while (total < 8192 && (r = tin.read(buf, 0, Math.min(buf.length, 8192 - total))) > 0) {
+                                baos.write(buf, 0, r);
+                                total += r;
+                            }
+                            byte[] raw = baos.toByteArray();
+                            if (isPrintableText(raw, raw.length)) {
+                                sb.append("--- trace (first ").append(raw.length).append(" bytes) ---\n");
+                                sb.append(new String(raw, StandardCharsets.UTF_8));
+                                if (sb.charAt(sb.length() - 1) != '\n') sb.append('\n');
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+                sb.append('\n');
+            }
+            os.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed reading exit history: " + t.getMessage());
+        }
+    }
+
     public static File buildCombinedLogFile(Context ctx) {
         File logDir = getLogDir(ctx);
         File errFile = new File(logDir, "last_run_err.txt");
@@ -96,6 +186,7 @@ public final class DriveLogSync {
         synchronized (SYNC_LOCK) {
             try (FileOutputStream fos = new FileOutputStream(combined, false)) {
                 fos.write(header.toString().getBytes(StandardCharsets.UTF_8));
+                appendExitHistory(fos, ctx);
                 appendFileSection(fos, "=== last_run_err.txt ===", errFile);
                 fos.write('\n');
                 appendFileSection(fos, "=== last_run_out.txt ===", outFile);

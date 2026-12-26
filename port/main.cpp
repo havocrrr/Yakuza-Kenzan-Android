@@ -676,8 +676,290 @@ extern "C" void infamous2_edge_watch_install(void);  /* edge_watch.c (PS3_EDGE_W
 #ifdef __ANDROID__
 #include <SDL2/SDL_main.h>
 #include <android/log.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
 #include <unistd.h>
+
+extern "C" __thread ppu_context* g_active_ctx;
+extern "C" __thread uint32_t g_last_hle_nid;
+extern "C" __thread const char* g_last_hle_name;
+
+static struct sigaction s_and_prev_sig[32];
+static int s_and_prev_valid[32];
+static volatile int s_and_in_crash = 0;
+static unsigned char s_and_main_altstack[65536];
+static unsigned char s_and_guest_altstack[65536];
+static char s_and_crash_buf[4096];
+
+static void and_install_altstack(unsigned char* buf, size_t sz)
+{
+    stack_t ss;
+    memset(&ss, 0, sizeof ss);
+    ss.ss_sp = buf;
+    ss.ss_size = sz;
+    sigaltstack(&ss, nullptr);
+}
+
+static size_t and_cb_str(size_t pos, const char* s)
+{
+    if (!s) s = "(null)";
+    while (*s && pos + 1 < sizeof s_and_crash_buf)
+        s_and_crash_buf[pos++] = *s++;
+    return pos;
+}
+
+static size_t and_cb_hex(size_t pos, uint64_t v, int min_digits)
+{
+    static const char hx[] = "0123456789ABCDEF";
+    char tmp[16];
+    int n = 0;
+    do {
+        tmp[n++] = hx[v & 0xFu];
+        v >>= 4;
+    } while (v && n < 16);
+    while (n < min_digits && n < 16) tmp[n++] = '0';
+    while (n > 0 && pos + 1 < sizeof s_and_crash_buf)
+        s_and_crash_buf[pos++] = tmp[--n];
+    return pos;
+}
+
+static size_t and_cb_dec(size_t pos, int64_t v)
+{
+    if (v < 0) {
+        if (pos + 1 < sizeof s_and_crash_buf) s_and_crash_buf[pos++] = '-';
+        uint64_t u = (uint64_t)(-(v + 1)) + 1u;
+        char tmp[20];
+        int n = 0;
+        do { tmp[n++] = (char)('0' + (u % 10u)); u /= 10u; } while (u && n < 20);
+        while (n > 0 && pos + 1 < sizeof s_and_crash_buf) s_and_crash_buf[pos++] = tmp[--n];
+        return pos;
+    }
+    uint64_t u = (uint64_t)v;
+    char tmp[20];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + (u % 10u)); u /= 10u; } while (u && n < 20);
+    while (n > 0 && pos + 1 < sizeof s_and_crash_buf) s_and_crash_buf[pos++] = tmp[--n];
+    return pos;
+}
+
+static const char* and_sig_name(int sig)
+{
+    switch (sig) {
+    case SIGSEGV: return "SIGSEGV";
+    case SIGBUS:  return "SIGBUS";
+    case SIGABRT: return "SIGABRT";
+    case SIGILL:  return "SIGILL";
+    case SIGFPE:  return "SIGFPE";
+    case SIGSYS:  return "SIGSYS";
+    default:      return "SIG?";
+    }
+}
+
+static size_t and_cb_dladdr(size_t pos, const char* label, uintptr_t addr)
+{
+    pos = and_cb_str(pos, label);
+    pos = and_cb_str(pos, "=0x");
+    pos = and_cb_hex(pos, addr, 1);
+    Dl_info di;
+    if (addr && dladdr((const void*)addr, &di) && di.dli_fname) {
+        const char* base = di.dli_fname;
+        for (const char* p = di.dli_fname; *p; p++)
+            if (*p == '/') base = p + 1;
+        pos = and_cb_str(pos, " (");
+        pos = and_cb_str(pos, base);
+        pos = and_cb_str(pos, "+0x");
+        pos = and_cb_hex(pos, addr - (uintptr_t)di.dli_fbase, 1);
+        pos = and_cb_str(pos, ")");
+    }
+    return pos;
+}
+
+static uint64_t and_vm_read64_safe(uint32_t ea)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | vm_base[(size_t)ea + (size_t)i];
+    return v;
+}
+
+static void and_cb_append_proc_status(size_t* ppos)
+{
+    size_t pos = *ppos;
+    int fd = open("/proc/self/status", O_RDONLY);
+    if (fd < 0) return;
+    char sbuf[2048];
+    ssize_t n = read(fd, sbuf, sizeof(sbuf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    sbuf[n] = 0;
+    pos = and_cb_str(pos, "[CRASH] status:\n");
+    const char* line = sbuf;
+    while (*line) {
+        const char* end = line;
+        while (*end && *end != '\n') end++;
+        const char* keys[] = { "VmPeak:", "VmSize:", "VmRSS:", "Threads:" };
+        bool keep = false;
+        for (const char* k : keys) {
+            size_t kl = strlen(k);
+            if ((size_t)(end - line) >= kl && memcmp(line, k, kl) == 0) { keep = true; break; }
+        }
+        if (keep) {
+            pos = and_cb_str(pos, "[CRASH]   ");
+            for (const char* c = line; c < end && pos + 2 < sizeof s_and_crash_buf; c++)
+                s_and_crash_buf[pos++] = *c;
+            if (pos + 1 < sizeof s_and_crash_buf) s_and_crash_buf[pos++] = '\n';
+        }
+        line = *end ? end + 1 : end;
+    }
+    *ppos = pos;
+}
+
+static void and_crash_handler(int sig, siginfo_t* si, void* uctx)
+{
+    if (__atomic_exchange_n(&s_and_in_crash, 1, __ATOMIC_SEQ_CST)) {
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof dfl);
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        sigaction(sig, &dfl, nullptr);
+        if (sig == SIGABRT) raise(sig);
+        return;
+    }
+
+    const uintptr_t fault = si ? (uintptr_t)si->si_addr : 0;
+    const uintptr_t vmb = (uintptr_t)vm_base;
+    const bool in_vm = (vmb != 0 && fault >= vmb && fault < vmb + VM_SIZE);
+
+    size_t pos = 0;
+    pos = and_cb_str(pos, "\n[CRASH] signal=");
+    pos = and_cb_dec(pos, sig);
+    pos = and_cb_str(pos, " (");
+    pos = and_cb_str(pos, and_sig_name(sig));
+    pos = and_cb_str(pos, ") code=");
+    pos = and_cb_dec(pos, si ? si->si_code : 0);
+    pos = and_cb_str(pos, " addr=0x");
+    pos = and_cb_hex(pos, fault, 1);
+    pos = and_cb_str(pos, " tid=");
+    pos = and_cb_dec(pos, (int64_t)syscall(SYS_gettid));
+    if (in_vm) {
+        pos = and_cb_str(pos, " guest_ea=0x");
+        pos = and_cb_hex(pos, fault - vmb, 8);
+    }
+    pos = and_cb_str(pos, "\n");
+
+#if defined(__aarch64__)
+    if (uctx) {
+        const ucontext_t* uc = (const ucontext_t*)uctx;
+        const uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+        const uintptr_t lr = (uintptr_t)uc->uc_mcontext.regs[30];
+        const uintptr_t sp = (uintptr_t)uc->uc_mcontext.sp;
+        pos = and_cb_str(pos, "[CRASH] ");
+        pos = and_cb_dladdr(pos, "pc", pc);
+        pos = and_cb_str(pos, " ");
+        pos = and_cb_dladdr(pos, "lr", lr);
+        pos = and_cb_str(pos, " sp=0x");
+        pos = and_cb_hex(pos, sp, 1);
+        pos = and_cb_str(pos, "\n");
+    }
+#endif
+
+    ppu_context* ctx = g_active_ctx;
+    if (ctx) {
+        pos = and_cb_str(pos, "[CRASH] guest tid=");
+        pos = and_cb_dec(pos, (int64_t)ctx->thread_id);
+        pos = and_cb_str(pos, " cia=0x");
+        pos = and_cb_hex(pos, (uint32_t)ctx->cia, 8);
+        pos = and_cb_str(pos, " lr=0x");
+        pos = and_cb_hex(pos, (uint32_t)ctx->lr, 8);
+        pos = and_cb_str(pos, " ctr=0x");
+        pos = and_cb_hex(pos, (uint32_t)ctx->ctr, 8);
+        pos = and_cb_str(pos, " r1=0x");
+        pos = and_cb_hex(pos, (uint32_t)ctx->gpr[1], 8);
+        pos = and_cb_str(pos, " r3=0x");
+        pos = and_cb_hex(pos, (uint32_t)ctx->gpr[3], 8);
+        pos = and_cb_str(pos, " r4=0x");
+        pos = and_cb_hex(pos, (uint32_t)ctx->gpr[4], 8);
+        pos = and_cb_str(pos, "\n[CRASH] last_hle=0x");
+        pos = and_cb_hex(pos, g_last_hle_nid, 8);
+        pos = and_cb_str(pos, " (");
+        pos = and_cb_str(pos, g_last_hle_name ? g_last_hle_name : "");
+        pos = and_cb_str(pos, ")\n");
+
+        if (!in_vm && vmb != 0) {
+            uint32_t gsp = (uint32_t)ctx->gpr[1];
+            if (gsp >= 0x10000u && gsp < 0xEFF00000u && (gsp & 3u) == 0u) {
+                pos = and_cb_str(pos, "[CRASH] guest_chain:");
+                for (int d = 0; d < 12 && gsp >= 0x10000u && gsp < 0xEFF00000u; d++) {
+                    uint32_t next = (uint32_t)and_vm_read64_safe(gsp);
+                    if (!next || next <= gsp || next >= 0xEFF00000u || (next & 3u) != 0u) break;
+                    uint32_t glr = (uint32_t)and_vm_read64_safe(next + 16u);
+                    pos = and_cb_str(pos, " 0x");
+                    pos = and_cb_hex(pos, glr, 8);
+                    gsp = next;
+                }
+                pos = and_cb_str(pos, "\n");
+            }
+        }
+    }
+
+    and_cb_append_proc_status(&pos);
+    s_and_crash_buf[pos] = 0;
+
+    size_t off = 0;
+    while (off < pos) {
+        ssize_t w = write(2, s_and_crash_buf + off, pos - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    fsync(2);
+    __android_log_print(ANDROID_LOG_FATAL, "KenzanRecomp", "%s", s_and_crash_buf);
+
+    if (sig == SIGABRT) {
+        struct sigaction dfl;
+        memset(&dfl, 0, sizeof dfl);
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        sigaction(SIGABRT, &dfl, nullptr);
+        raise(SIGABRT);
+        return;
+    }
+
+    if (sig > 0 && sig < 32 && s_and_prev_valid[sig]) {
+        const struct sigaction& prev = s_and_prev_sig[sig];
+        if ((prev.sa_flags & SA_SIGINFO) && prev.sa_sigaction) {
+            prev.sa_sigaction(sig, si, uctx);
+            return;
+        }
+        if (prev.sa_handler && prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN) {
+            prev.sa_handler(sig);
+            return;
+        }
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, nullptr);
+}
+
+static void android_install_crash_handler(void)
+{
+    and_install_altstack(s_and_main_altstack, sizeof s_and_main_altstack);
+    static const int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGSYS };
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = and_crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    for (int s : sigs) {
+        if (sigaction(s, &sa, &s_and_prev_sig[s]) == 0)
+            s_and_prev_valid[s] = 1;
+    }
+}
 
 static void android_setup_env_and_logs(int* argc, char*** argv)
 {
@@ -715,6 +997,13 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("PS3RECOMP_VK_GUEST_PROGRAMS", "1");
     set_default("PS3RECOMP_VK_PRESENT", "fifo");
     set_default("PS3RECOMP_AA", "off");
+    set_default("PS3RECOMP_WTRACK", "0");
+    set_default("PS3RECOMP_VK_FIF", "1");
+    set_default("PS3RECOMP_VK_STAGE_MB", "32");
+    set_default("PS3RECOMP_VK_TEXSUB_MB", "256");
+    set_default("PS3RECOMP_ENG_TEXCACHE_MB", "256");
+    set_default("PS3RECOMP_ENG_TEXCACHE", "2048");
+    set_default("PS3RECOMP_VK_PIPE_THREADS", "1");
 
     const char* logdir = getenv("KZ_ANDROID_LOG_DIR");
     if (logdir && logdir[0]) {
@@ -766,6 +1055,7 @@ int main(int argc, char** argv)
         return 2;
 #elif defined(__ANDROID__)
     android_setup_env_and_logs(&argc, &argv);
+    android_install_crash_handler();
 #endif
     if (argc < 2) {
         printf("usage: %s <PPU ELF>\n", argv[0]);
@@ -919,6 +1209,39 @@ int main(int argc, char** argv)
         rc = ba.rc;
     } else {
         rc = ppu_run(entry, STACK_TOP);
+    }
+#elif defined(__ANDROID__)
+    int rc = 0;
+    {
+        struct and_boot_args { uint32_t entry; int rc; };
+        and_boot_args ba = { entry, 0 };
+        auto body = [](void* a) -> void* {
+            and_boot_args* b = (and_boot_args*)a;
+            and_install_altstack(s_and_guest_altstack, sizeof s_and_guest_altstack);
+            b->rc = ppu_run(b->entry, STACK_TOP);
+            return nullptr;
+        };
+        static const size_t kTryStacks[] = { 64u << 20, 32u << 20, 16u << 20 };
+        pthread_t th;
+        bool spawned = false;
+        for (size_t st : kTryStacks) {
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            if (pthread_attr_setstacksize(&attr, st) == 0 &&
+                pthread_create(&th, &attr, body, &ba) == 0) {
+                pthread_attr_destroy(&attr);
+                fprintf(stderr, "[boot] Android main guest thread stack: %zu MB\n", st >> 20);
+                pthread_join(th, nullptr);
+                rc = ba.rc;
+                spawned = true;
+                break;
+            }
+            pthread_attr_destroy(&attr);
+        }
+        if (!spawned) {
+            fprintf(stderr, "[boot] Android main guest thread fallback to SDLThread stack\n");
+            rc = ppu_run(entry, STACK_TOP);
+        }
     }
 #else
     int rc = ppu_run(entry, STACK_TOP);

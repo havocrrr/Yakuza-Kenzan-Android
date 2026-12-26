@@ -1474,7 +1474,11 @@ static VkDeviceSize vk_stage_floor(void)
     static VkDeviceSize v;
     if (!v) {
         const char* e = getenv("PS3RECOMP_VK_STAGE_MB");
+#ifdef __ANDROID__
+        int mb = (e && *e) ? atoi(e) : 32;
+#else
         int mb = (e && *e) ? atoi(e) : 128;
+#endif
         if (mb < 16) mb = 16;
         if (mb > 1024) mb = 1024;
         v = (VkDeviceSize)mb << 20;
@@ -1496,7 +1500,12 @@ static int64_t vk_batch_stage(VkDeviceSize bytes)
         if (pass) break;
         const int was_recording = s_batch.recording;   /* a full arena mid-batch, not a first use */
         vk_batch_flush();
-        if (vk_batch_arena_grow(&s_batch.sarena, bytes, was_recording, 1024ull << 20, vk_stage_floor(),
+#ifdef __ANDROID__
+        const VkDeviceSize stage_cap = 128ull << 20;
+#else
+        const VkDeviceSize stage_cap = 1024ull << 20;
+#endif
+        if (vk_batch_arena_grow(&s_batch.sarena, bytes, was_recording, stage_cap, vk_stage_floor(),
                                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, "staging"))
             return -1;
     }
@@ -1517,11 +1526,18 @@ static int64_t vk_batch_gstage(VkDeviceSize bytes)
         const int was_recording = s_batch.recording;
         vk_batch_flush();
         const VkDeviceSize old = s_batch.garena.buf ? s_batch.garena.size : 0;
-        const VkDeviceSize need = vk_arena_need(&s_batch.garena, bytes, was_recording, 512ull << 20, "GPU bounce");
+#ifdef __ANDROID__
+        const VkDeviceSize gstage_cap = 128ull << 20;
+        const VkDeviceSize gstage_floor = 16u << 20;
+#else
+        const VkDeviceSize gstage_cap = 512ull << 20;
+        const VkDeviceSize gstage_floor = 64u << 20;
+#endif
+        const VkDeviceSize need = vk_arena_need(&s_batch.garena, bytes, was_recording, gstage_cap, "GPU bounce");
         if (s_batch.garena.buf && s_batch.garena.size >= need) continue;
         /* [res] the depth decodes it bounces are s^2 larger: as many fit a batch as at 1x */
         VkDeviceSize size = s_batch.garena.size ? s_batch.garena.size * 2
-                                                : ((VkDeviceSize)(64u << 20) * s_res.xn * s_res.q / (4u * s_res.xd));   /* [wide] x * y (q * q / 16 at 16:9) */
+                                                : ((VkDeviceSize)gstage_floor * s_res.xn * s_res.q / (4u * s_res.xd));   /* [wide] x * y (q * q / 16 at 16:9) */
         while (size < need) size *= 2;
         vk_destroy_buffer(&s_batch.garena);
         if (vk_create_device_buffer(&s_batch.garena, size,
@@ -2631,6 +2647,15 @@ static void vk_sc_stats(const char* when)
     vk_pa_stats();                             /* (stutter) waits, skips, prewarm, textures */
 }
 
+#ifdef __ANDROID__
+static pthread_mutex_t s_sc_pc_mx = PTHREAD_MUTEX_INITIALIZER;
+static inline void vk_sc_pc_lock(void)   { pthread_mutex_lock(&s_sc_pc_mx); }
+static inline void vk_sc_pc_unlock(void) { pthread_mutex_unlock(&s_sc_pc_mx); }
+#else
+static inline void vk_sc_pc_lock(void)   {}
+static inline void vk_sc_pc_unlock(void) {}
+#endif
+
 /* why: 0 periodic, 1 idle, 2 shutdown (the trace's b). The caller resets pc_new and
  * pc_last_save: this also runs on the background saver (vk_sc_save_async). */
 static void vk_sc_save_pipelines(u32 why)
@@ -2640,9 +2665,14 @@ static void vk_sc_save_pipelines(u32 why)
     u32 kb = 0;
     size_t n = 0;
     u8* data = NULL;
-    if (pvkGetPipelineCacheData(s_vk.device, s_sc.pc, &n, NULL) == VK_SUCCESS && n)
+    VkResult pr = VK_ERROR_UNKNOWN;
+    vk_sc_pc_lock();
+    if (pvkGetPipelineCacheData(s_vk.device, s_sc.pc, &n, NULL) == VK_SUCCESS && n) {
         data = (u8*)malloc(n);
-    if (data && pvkGetPipelineCacheData(s_vk.device, s_sc.pc, &n, data) == VK_SUCCESS) {
+        if (data) pr = pvkGetPipelineCacheData(s_vk.device, s_sc.pc, &n, data);
+    }
+    vk_sc_pc_unlock();
+    if (data && pr == VK_SUCCESS) {
         const u64 h = vk_sc_blob_hash(data, n);
         if (h != s_sc.pc_hash || (u64)n != s_sc.pc_size) {
             u8 head[VK_SC_PC_HEADER];
@@ -2773,7 +2803,9 @@ static VkResult vk_sc_create_pipeline(const VkGraphicsPipelineCreateInfo* gci,
 {
     const u64 t0 = ps3_ft_now();
     vk_pipe_test_cold();
+    vk_sc_pc_lock();
     const VkResult r = pvkCreateGraphicsPipelines(s_vk.device, s_sc.pc, 1, gci, NULL, out);
+    vk_sc_pc_unlock();
     const u64 t1 = ps3_ft_now();
     if (PS3_FT_ON()) ps3_ft_span(PS3_FT_COMPILE, 3, r == VK_SUCCESS ? 1u : 0u, site, t0, t1);
     s_sc.pipes++;
@@ -6277,7 +6309,11 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
  * PS3RECOMP_VK_TEXSUB_MB=<n>: the blocks' total (default 1024); 0 = every
  * texture its own allocation, the old way. The idea is from
  * ThiagoFraga761/infamous2-pc's PS3RECOMP_VK_TEXSUB_MB (MIT); own code. */
+#ifdef __ANDROID__
+#define VK_TS_BLOCK      (4ull << 20)
+#else
 #define VK_TS_BLOCK      (16ull << 20)
+#endif
 #define VK_TS_MIN_SHIFT  12u
 #define VK_TS_MAX_SHIFT  20u
 #define VK_TS_CLASSES    (VK_TS_MAX_SHIFT - VK_TS_MIN_SHIFT + 1u)
@@ -6298,9 +6334,14 @@ static u32 vk_ts_alloc(const VkMemoryRequirements* req, u32 type, VkDeviceMemory
 {
     if (__builtin_expect(s_ts.cap_mb < 0, 0)) {
         const char* e = getenv("PS3RECOMP_VK_TEXSUB_MB");
+#ifdef __ANDROID__
+        s_ts.cap_mb = (e && *e) ? atol(e) : 256;
+#else
         s_ts.cap_mb = (e && *e) ? atol(e) : 1024;
+#endif
         if (s_ts.cap_mb < 0) s_ts.cap_mb = 0;
-        VK_LOG("texture memory blocks: %ld MB of 16 MB blocks (PS3RECOMP_VK_TEXSUB_MB)\n", s_ts.cap_mb);
+        VK_LOG("texture memory blocks: %ld MB of %llu MB blocks (PS3RECOMP_VK_TEXSUB_MB)\n",
+               s_ts.cap_mb, (unsigned long long)(VK_TS_BLOCK >> 20));
     }
     if (!s_ts.cap_mb || type >= 32u) return 0;
     const VkDeviceSize need = req->size > req->alignment ? req->size : req->alignment;
@@ -8223,11 +8264,20 @@ static int vk_batch_reserve(VkDeviceSize vb, VkDeviceSize ib, VkDeviceSize ub,
         if (ov_i) rsx_lim_event(RSX_LIM_VK_ARENA_I, 0, "index arena full mid-frame: wait, then it grows");
         if (ov_u) rsx_lim_event(RSX_LIM_VK_ARENA_U, 0, "uniform arena full mid-frame: wait, then it grows");
         vk_batch_flush();                       /* idle from here: arenas may grow */
-        if (vk_batch_arena_grow(&s_batch.varena, vb, ov_v, 512ull << 20, 32u << 20,
+#ifdef __ANDROID__
+        const VkDeviceSize v_cap = 128ull << 20, v_flr = 8u << 20;
+        const VkDeviceSize i_cap = 64ull << 20,  i_flr = 4u << 20;
+        const VkDeviceSize u_cap = 128ull << 20, u_flr = 16u << 20;
+#else
+        const VkDeviceSize v_cap = 512ull << 20, v_flr = 32u << 20;
+        const VkDeviceSize i_cap = 256ull << 20, i_flr = 8u << 20;
+        const VkDeviceSize u_cap = 1024ull << 20, u_flr = 64u << 20;
+#endif
+        if (vk_batch_arena_grow(&s_batch.varena, vb, ov_v, v_cap, v_flr,
                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, "vertex") ||
-            vk_batch_arena_grow(&s_batch.iarena, ib ? ib : 4u, ov_i, 256ull << 20, 8u << 20,
+            vk_batch_arena_grow(&s_batch.iarena, ib ? ib : 4u, ov_i, i_cap, i_flr,
                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "index") ||
-            vk_batch_arena_grow(&s_batch.uarena, ub, ov_u, 1024ull << 20, 64u << 20,
+            vk_batch_arena_grow(&s_batch.uarena, ub, ov_u, u_cap, u_flr,
                                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "uniform"))
             return -1;
     }

@@ -183,6 +183,13 @@ public class KenzanActivity extends SDLActivity {
         setEnv("PS3_OVERLAY_INI", new File(baseExt, "overlay.ini").getAbsolutePath());
         setEnv("PS3RECOMP_VK_PRESENT", "fifo");
         setEnv("PS3RECOMP_AA", "off");
+        setEnv("PS3RECOMP_WTRACK", "0");
+        setEnv("PS3RECOMP_VK_FIF", "1");
+        setEnv("PS3RECOMP_VK_STAGE_MB", "32");
+        setEnv("PS3RECOMP_VK_TEXSUB_MB", "256");
+        setEnv("PS3RECOMP_ENG_TEXCACHE_MB", "256");
+        setEnv("PS3RECOMP_ENG_TEXCACHE", "2048");
+        setEnv("PS3RECOMP_VK_PIPE_THREADS", "1");
         setEnv("KZ_INI", new File(baseExt, "kenzan.ini").getAbsolutePath());
         setEnv("PS3_INPUT_MAP", new File(baseExt, "input.toml").getAbsolutePath());
         setEnv("PS3_LOOSE_MODS_DIR", mods.getAbsolutePath());

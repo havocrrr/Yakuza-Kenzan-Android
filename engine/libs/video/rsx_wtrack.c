@@ -280,8 +280,12 @@ static void wt_segv(int sig, siginfo_t* si, void* uc)
     const uint32_t P = (uint32_t)((a - base) >> WT_SHIFT);
     const char st = __atomic_load_n(&s_prot[P], __ATOMIC_SEQ_CST);
     if (!(st & 2)) { wt_chain(sig, si, uc); return; }        /* never ours */
-    if (!(st & 1)) return;                                    /* another thread unprotected it meanwhile: retry */
-    if (mprotect(vm_base + ((size_t)P << WT_SHIFT), WT_PAGE, PROT_READ | PROT_WRITE) != 0) { wt_chain(sig, si, uc); return; }
+    if (mprotect(vm_base + ((size_t)P << WT_SHIFT), WT_PAGE, PROT_READ | PROT_WRITE) != 0) {
+        static const char msg[] = "[wtrack] mprotect RW failed in SIGSEGV handler\n";
+        if (write(2, msg, sizeof(msg) - 1) < 0) {}
+        wt_chain(sig, si, uc);
+        return;
+    }
     __atomic_fetch_add(&s_ver[P], 1, __ATOMIC_SEQ_CST);
     __atomic_fetch_and(&s_prot[P], (char)~1, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&s_faults, 1, __ATOMIC_RELAXED);
@@ -308,7 +312,11 @@ int rsx_wt_mode(void)
 {
     if (__builtin_expect(s_mode >= 0, 1)) return s_mode;
     const char* e = getenv("PS3RECOMP_WTRACK");
+#ifdef __ANDROID__
+    int m = e ? atoi(e) : 0;
+#else
     int m = e ? atoi(e) : 1;
+#endif
     { const char* g = getenv("PS3RECOMP_WTRACK_HOT_GAP"); if (g && *g) { long v = atol(g); s_hot_gap = v < 1 ? 1u : v > 240 ? 240u : (uint32_t)v; } }
     if (m < 0 || m > 2) m = 1;
     if (m && vm_base && sysconf(_SC_PAGESIZE) == (long)WT_PAGE) {

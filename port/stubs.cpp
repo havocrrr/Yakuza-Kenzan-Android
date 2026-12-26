@@ -638,12 +638,25 @@ static void* kz_android_watchdog_thread(void*)
         } else {
             same_secs += 2;
         }
-        if (dumps < 4 && !snap_done && elapsed == 24) {
+        if (elapsed % 30 == 0) {
+            char rss[32] = "?", vsz[32] = "?", thr[16] = "?";
+            if (FILE* sf = fopen("/proc/self/status", "r")) {
+                char line[160];
+                while (fgets(line, sizeof line, sf)) {
+                    if (!strncmp(line, "VmRSS:", 6)) sscanf(line + 6, "%31s", rss);
+                    else if (!strncmp(line, "VmSize:", 7)) sscanf(line + 7, "%31s", vsz);
+                    else if (!strncmp(line, "Threads:", 8)) sscanf(line + 8, "%15s", thr);
+                }
+                fclose(sf);
+            }
+            fprintf(stderr, "[kzmem] %u s VmRSS=%skB VmSize=%skB Threads=%s\n", elapsed, rss, vsz, thr);
+        }
+        if (dumps < 8 && !snap_done && elapsed == 24) {
             snap_done = 1;
             dumps++;
             fprintf(stderr, "[kzdump] snapshot at %u s (flips=%u)\n", elapsed, flips);
             kz_dump_thread(nullptr);
-        } else if (dumps < 4 && elapsed >= 12 && same_secs >= 10 && !stall_dumped) {
+        } else if (dumps < 8 && elapsed >= 12 && same_secs >= 6 && !stall_dumped) {
             stall_dumped = 1;
             dumps++;
             fprintf(stderr, "[kzdump] stall detected (flips=%u unchanged for %us)\n", flips, same_secs);
