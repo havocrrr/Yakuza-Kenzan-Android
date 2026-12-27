@@ -611,7 +611,7 @@ static VkImageAspectFlags s_vk_ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
  * pool reset at every flush, so nothing a pending draw uses is overwritten.
  * PS3RECOMP_VK_BATCH=0 restores the synchronous path (A/B). */
 #ifdef __ANDROID__
-#define VK_BATCH_SETS 2048u
+#define VK_BATCH_SETS 16384u
 #else
 #define VK_BATCH_SETS 16384u   /* per-draw sets a frame can hold before a mid-frame flush: the Empire City wide shots draw 5-8k (4096 cost a submit-and-wait each such frame) */
 #endif
@@ -717,6 +717,7 @@ static int vk_fif_busy(void)
  * a frame (a batch flush, a readback) and the waits for the other frame in
  * flight, since the last present; the source line of the longest flush. */
 static struct { unsigned long long flush_n, flush_ns, flush_max, fif_ns; int flush_line; } s_ha;
+static volatile unsigned long long s_kz_gpu_wait_ns, s_kz_flush_ns, s_kz_acq_ns, s_kz_present_n;
 /* wait for the other slot's frame (its cleanup stays for its turn) */
 static void vk_fif_wait_other(void)
 {
@@ -728,7 +729,9 @@ static void vk_fif_wait_other(void)
     if (s_fif_pending[o]) {
         const uint64_t t0 = ps3_ft_now();
         pvkWaitForFences(s_vk.device, 1, &s_fif_fence[o], VK_TRUE, UINT64_MAX);
-        s_ha.fif_ns += ps3_ft_now() - t0;
+        const uint64_t dt = ps3_ft_now() - t0;
+        s_ha.fif_ns += dt;
+        __atomic_add_fetch(&s_kz_gpu_wait_ns, dt, __ATOMIC_RELAXED);
     }
 }
 
@@ -1366,6 +1369,7 @@ static int vk_submit_and_wait_at(int line)
     VK_CHECK(pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     { const uint64_t d = ps3_ft_now() - hs0;
       s_ha.flush_n++; s_ha.flush_ns += d;
+      __atomic_add_fetch(&s_kz_flush_ns, d, __ATOMIC_RELAXED);
       if (d > s_ha.flush_max) { s_ha.flush_max = d; s_ha.flush_line = line; } }
     if (ft0) ps3_ft_span(PS3_FT_GPU_WAIT, 0, was_batch ? 3u : 0u, s_batch.draws, ft0, ps3_ft_now());
     if (was_batch) vk_batch_completed();
@@ -1388,7 +1392,7 @@ static void vk_batch_completed(void)
         s_batch.flushes++;
         s_batch.flushed_draws += s_batch.draws;
 #ifdef __ANDROID__
-        if (s_batch.draws >= 512u || rsx_vulkan_trim_pending() > 0)
+        if (rsx_vulkan_trim_pending() >= 10)
             __atomic_store_n(&s_vk_cmd_release, 1, __ATOMIC_RELAXED);
 #endif
         if (s_batch.draws > s_batch.max_draws) s_batch.max_draws = s_batch.draws;
@@ -1503,7 +1507,7 @@ static VkDeviceSize vk_stage_floor(void)
     if (!v) {
         const char* e = getenv("PS3RECOMP_VK_STAGE_MB");
 #ifdef __ANDROID__
-        int mb = (e && *e) ? atoi(e) : 8;
+        int mb = (e && *e) ? atoi(e) : 16;
         if (mb < 8) mb = 8;
 #else
         int mb = (e && *e) ? atoi(e) : 128;
@@ -1530,7 +1534,7 @@ static int64_t vk_batch_stage(VkDeviceSize bytes)
         const int was_recording = s_batch.recording;   /* a full arena mid-batch, not a first use */
         vk_batch_flush();
 #ifdef __ANDROID__
-        const VkDeviceSize stage_cap = 16ull << 20;
+        const VkDeviceSize stage_cap = 64ull << 20;
 #else
         const VkDeviceSize stage_cap = 1024ull << 20;
 #endif
@@ -1556,8 +1560,8 @@ static int64_t vk_batch_gstage(VkDeviceSize bytes)
         vk_batch_flush();
         const VkDeviceSize old = s_batch.garena.buf ? s_batch.garena.size : 0;
 #ifdef __ANDROID__
-        const VkDeviceSize gstage_cap = 16ull << 20;
-        const VkDeviceSize gstage_floor = 4u << 20;
+        const VkDeviceSize gstage_cap = 32ull << 20;
+        const VkDeviceSize gstage_floor = 8u << 20;
 #else
         const VkDeviceSize gstage_cap = 512ull << 20;
         const VkDeviceSize gstage_floor = 64u << 20;
@@ -1955,8 +1959,8 @@ static void vk_cb_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
  * a = KB written (0: unchanged or failed), b = 0 periodic, 1 idle, 2 shutdown.
  * -------------------------------------------------------------------------*/
 #ifdef __ANDROID__
-#define VK_SC_VERSION      "ps3recomp-vk-spirv-4"   /* 4: Android scalarized VP flow, dead o[]/v[] elided, reused temps */
-#define VK_SC_PC_FMT       3u
+#define VK_SC_VERSION      "ps3recomp-vk-spirv-5"   /* 5: SPIRV-Tools-opt + Android fast VP mul/dot/safe-RCP */
+#define VK_SC_PC_FMT       4u
 #else
 #define VK_SC_VERSION      "ps3recomp-vk-spirv-2"   /* bump: the translation changed (2: one binding per unit) */
 #define VK_SC_PC_FMT       1u
@@ -5358,6 +5362,19 @@ static void vk_trim_memory_check(void)
 {
     const int lvl = __atomic_exchange_n(&s_vk_trim_level, 0, __ATOMIC_ACQ_REL);
     if (!lvl || !s_vk.device) return;
+#ifdef __ANDROID__
+    if (lvl < 10) {
+        long ev_dvsz_kb = 0;
+        const unsigned ev_pipes = vk_eng_evict_idle_pipelines(0, 384u, &ev_dvsz_kb);
+        if (ev_pipes)
+            fprintf(stderr, "[kzmem] trim(level=%d): evicted %u idle pipes (live=%u big=%u dVsz=%+ldkB)\n",
+                    lvl, ev_pipes,
+                    __atomic_load_n(&s_vk_live_pipes, __ATOMIC_RELAXED),
+                    __atomic_load_n(&s_vk_big_pipes, __ATOMIC_RELAXED),
+                    ev_dvsz_kb);
+        return;
+    }
+#endif
     __atomic_store_n(&s_vk_cmd_release, 1, __ATOMIC_RELEASE);
     vk_tq_sync();
     vk_batch_flush();
@@ -5367,7 +5384,7 @@ static void vk_trim_memory_check(void)
     vk_batch_flush();
 #ifdef __ANDROID__
     long ev_dvsz_kb = 0;
-    const unsigned ev_pipes = vk_eng_evict_idle_pipelines(lvl >= 15, lvl >= 15 ? 96u : 192u, &ev_dvsz_kb);
+    const unsigned ev_pipes = vk_eng_evict_idle_pipelines(lvl >= 15, lvl >= 15 ? 160u : 384u, &ev_dvsz_kb);
 #endif
     const u32 np = s_imgpool_n;
     for (u32 k = 0; k < s_imgpool_n; k++) vk_destroy_image_real(&s_imgpool[k]);
@@ -5395,10 +5412,10 @@ static void vk_present_window(void)
     static u32 s_last_auto_evict_frame = 0;
     const u32 big_p = __atomic_load_n(&s_vk_big_pipes, __ATOMIC_RELAXED);
     const u32 live_p = __atomic_load_n(&s_vk_live_pipes, __ATOMIC_RELAXED);
-    if ((big_p > 16u && s_vk_frame_seq - s_last_auto_evict_frame >= 30u) ||
-        (live_p > 256u && s_vk_frame_seq - s_last_auto_evict_frame >= 120u)) {
+    if ((big_p > 32u && s_vk_frame_seq - s_last_auto_evict_frame >= 120u) ||
+        (live_p > 512u && s_vk_frame_seq - s_last_auto_evict_frame >= 300u)) {
         s_last_auto_evict_frame = s_vk_frame_seq;
-        rsx_vulkan_request_trim_memory(10);
+        rsx_vulkan_request_trim_memory(5);
     }
 #endif
     vk_trim_memory_check();
@@ -5432,7 +5449,9 @@ static void vk_present_window_body(void)
     const u64 ta = ps3_ft_now();             /* (rsx5) timed and bounded (vk_acquire_timeout) */
     VkResult r = pvkAcquireNextImageKHR(s_vk.device, s_vk.swapchain, vk_acquire_timeout(),
                                         s_vk.sem_acquire, VK_NULL_HANDLE, &idx);
-    vk_pt_note(0, ps3_ft_now() - ta);
+    const u64 acq_dt = ps3_ft_now() - ta;
+    vk_pt_note(0, acq_dt);
+    __atomic_add_fetch(&s_kz_acq_ns, acq_dt, __ATOMIC_RELAXED);
     /* not shown: the frame stays open and goes with the next one, as on a failed acquire */
     if (r == VK_TIMEOUT || r == VK_NOT_READY) { vk_pt_skip(r); return; }
     if (r == VK_ERROR_SURFACE_LOST_KHR) { vk_surface_lost(); return; }
@@ -5516,12 +5535,15 @@ static void vk_present_window_body(void)
         return;
     }
     const int fif = vk_fif_on();
+    __atomic_add_fetch(&s_kz_present_n, 1ull, __ATOMIC_RELAXED);
     if (fif) {
         s_fif_pending[s_fif_cur] = 1;          /* waited for when the slot comes round */
     } else {
-        const uint64_t ft0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+        const uint64_t ft0 = ps3_ft_now();
         pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX);
-        if (ft0) ps3_ft_span(PS3_FT_GPU_WAIT, 0, 1u, s_batch.draws, ft0, ps3_ft_now());
+        const uint64_t ft1 = ps3_ft_now();
+        __atomic_add_fetch(&s_kz_gpu_wait_ns, ft1 - ft0, __ATOMIC_RELAXED);
+        if (PS3_FT_ON()) ps3_ft_span(PS3_FT_GPU_WAIT, 0, 1u, s_batch.draws, ft0, ft1);
         if (was_batch) vk_batch_completed();
         vk_shot_fence_done(s_vk.fence);        /* (rsx5) */
     }
@@ -8944,9 +8966,9 @@ static int vk_batch_reserve(VkDeviceSize vb, VkDeviceSize ib, VkDeviceSize ub,
         if (ov_u) rsx_lim_event(RSX_LIM_VK_ARENA_U, 0, "uniform arena full mid-frame: wait, then it grows");
         vk_batch_flush();                       /* idle from here: arenas may grow */
 #ifdef __ANDROID__
-        const VkDeviceSize v_cap = 16ull << 20, v_flr = 8u << 20;
-        const VkDeviceSize i_cap = 8ull << 20, i_flr = 4u << 20;
-        const VkDeviceSize u_cap = 16ull << 20, u_flr = 8u << 20;
+        const VkDeviceSize v_cap = 64ull << 20,  v_flr = 16u << 20;
+        const VkDeviceSize i_cap = 32ull << 20,  i_flr = 8u << 20;
+        const VkDeviceSize u_cap = 128ull << 20, u_flr = 32u << 20;
 #else
         const VkDeviceSize v_cap = 512ull << 20, v_flr = 32u << 20;
         const VkDeviceSize i_cap = 256ull << 20, i_flr = 8u << 20;
@@ -9007,10 +9029,10 @@ static VkDescriptorSet vk_batch_alloc_set(void)
  * arena before -- host memory. A released handle stays valid for the draws
  * already recorded: it is freed with the batch's dead objects. */
 #ifdef __ANDROID__
-#define VK_VB_CHUNK   (4ull << 20)
-#define VK_VB_CHUNKS  12u                    /* 48 MB ceiling (engine budgets 24 MB VC + 8 MB IC) */
-#define VK_VB_HANDLES (1u << 15)
-#define VK_VB_CLASSES 57u                    /* 256 B .. 4 MB */
+#define VK_VB_CHUNK   (8ull << 20)
+#define VK_VB_CHUNKS  24u                    /* 192 MB ceiling (engine budgets 128 MB VC + 32 MB IC) */
+#define VK_VB_HANDLES (1u << 16)
+#define VK_VB_CLASSES 61u                    /* 256 B .. 8 MB */
 #else
 #define VK_VB_CHUNK   (64ull << 20)
 #define VK_VB_CHUNKS  32u                    /* 2 GB ceiling (the engine budgets 512 MB) */
@@ -10572,6 +10594,7 @@ static void vk_fif_advance(void)
         pvkWaitForFences(s_vk.device, 1, &s_vk.fence, VK_TRUE, UINT64_MAX);
         const uint64_t ft1 = ps3_ft_now();
         s_ha.fif_ns += ft1 - ft0;
+        __atomic_add_fetch(&s_kz_gpu_wait_ns, ft1 - ft0, __ATOMIC_RELAXED);
         if (PS3_FT_ON()) ps3_ft_span(PS3_FT_GPU_WAIT, 0, 1u, 0, ft0, ft1);
         s_fif_pending[in] = 0;
         const u64 tb = ps3_ft_now();           /* (rsx5) slow= on the HITCH line */
@@ -11492,6 +11515,14 @@ void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out)
     out->pipes_live = __atomic_load_n(&s_vk_live_pipes, __ATOMIC_RELAXED);
     out->pipes_big = __atomic_load_n(&s_vk_big_pipes, __ATOMIC_RELAXED);
     out->pipes_evicted = __atomic_load_n(&s_vk_evicted_pipes, __ATOMIC_RELAXED);
+    out->presents = __atomic_load_n(&s_kz_present_n, __ATOMIC_RELAXED);
+    out->gpu_wait_ns = __atomic_load_n(&s_kz_gpu_wait_ns, __ATOMIC_RELAXED);
+    out->flush_wait_ns = __atomic_load_n(&s_kz_flush_ns, __ATOMIC_RELAXED);
+    out->acq_wait_ns = __atomic_load_n(&s_kz_acq_ns, __ATOMIC_RELAXED);
+    rsx_draw_engine_perf_stats(&out->vc_hit, &out->vc_new, &out->ic_hit, &out->pair_hit,
+                               &out->fd_fast, &out->vc_hashed_kb, &out->ic_hashed_kb);
+    extern void rsx_spirv_opt_stats(unsigned*, unsigned long long*, unsigned long long*);
+    rsx_spirv_opt_stats(&out->spv_opt_n, &out->spv_opt_in_kb, &out->spv_opt_out_kb);
 }
 #endif
 

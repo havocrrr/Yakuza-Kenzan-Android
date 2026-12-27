@@ -271,7 +271,14 @@ static int bud_logical(void)
     return n > 0 ? (int)n : 1;
 }
 int ps3_host_cpus(void)  { return bud_logical(); }
-int ps3_host_cores(void) { const int n = bud_logical(); return n > 1 ? n / 2 : 1; }   /* SMT assumed */
+int ps3_host_cores(void)
+{
+#if defined(__aarch64__) || defined(__arm__)
+    return bud_logical(); /* ARM has no SMT */
+#else
+    const int n = bud_logical(); return n > 1 ? n / 2 : 1;   /* SMT assumed */
+#endif
+}
 int ps3_host_core_scarce(void)
 {
     const char* e = getenv("PS3_CORE_SCARCE");

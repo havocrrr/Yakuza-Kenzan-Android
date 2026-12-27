@@ -1052,7 +1052,21 @@ s32 sys_get_random_number(void* buf, u64 size)
     /* Use /dev/urandom on Unix */
     FILE* f = fopen("/dev/urandom", "rb");
     if (f) {
+        extern void (*g_vm_host_io_hook)(uint32_t ea, uint32_t len, int end);
+        void (*const io_hook)(uint32_t, uint32_t, int) = g_vm_host_io_hook;
+        int hooked = 0;
+        uint32_t hook_ea = 0;
+        if (io_hook && size && vm_base && buf) {
+            const uintptr_t p = (uintptr_t)buf;
+            const uintptr_t base = (uintptr_t)vm_base;
+            if (p >= base && p - base < 0x100000000ull && size <= 0xFFFFFFFFull) {
+                hook_ea = (uint32_t)(p - base);
+                io_hook(hook_ea, (uint32_t)size, 0);
+                hooked = 1;
+            }
+        }
         fread(buf, 1, (size_t)size, f);
+        if (hooked) io_hook(hook_ea, (uint32_t)size, 1);
         fclose(f);
     } else {
         u8* p = (u8*)buf;

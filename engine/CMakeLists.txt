@@ -400,6 +400,21 @@ if(PS3RECOMP_RSX_VULKAN)
             target_link_libraries(ps3recomp_runtime PRIVATE
                 glslang::glslang-default-resource-limits)
         endif()
+        set(PS3RECOMP_SPIRV_OPT_INCLUDE_DIR "" CACHE PATH "Optional SPIRV-Tools include dir for HLSL legalization/optimization")
+        set(PS3RECOMP_SPIRV_OPT_LIB "" CACHE FILEPATH "Optional libSPIRV-Tools-opt.a path")
+        set(PS3RECOMP_SPIRV_TOOLS_LIB "" CACHE FILEPATH "Optional libSPIRV-Tools.a path")
+        if(PS3RECOMP_SPIRV_OPT_INCLUDE_DIR AND PS3RECOMP_SPIRV_OPT_LIB AND PS3RECOMP_SPIRV_TOOLS_LIB
+           AND EXISTS "${PS3RECOMP_SPIRV_OPT_INCLUDE_DIR}/spirv-tools/optimizer.hpp"
+           AND EXISTS "${PS3RECOMP_SPIRV_OPT_LIB}"
+           AND EXISTS "${PS3RECOMP_SPIRV_TOOLS_LIB}")
+            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
+                         APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_HAVE_SPIRV_TOOLS_OPT=1)
+            target_include_directories(ps3recomp_runtime PRIVATE "${PS3RECOMP_SPIRV_OPT_INCLUDE_DIR}")
+            target_link_libraries(ps3recomp_runtime PRIVATE
+                "${PS3RECOMP_SPIRV_OPT_LIB}"
+                "${PS3RECOMP_SPIRV_TOOLS_LIB}")
+            message(STATUS "  Vulkan:       SPIRV-Tools optimizer enabled (${PS3RECOMP_SPIRV_OPT_LIB})")
+        endif()
         message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
                        "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
     else()

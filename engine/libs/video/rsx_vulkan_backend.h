@@ -116,6 +116,10 @@ typedef struct rsx_vk_android_stats {
     unsigned dsets, dead_img, dead_fb, dead_vb;
     unsigned scalar_fp, scalar_vp, scalar_regs;
     unsigned pipes_live, pipes_big, pipes_evicted;
+    unsigned long long presents, gpu_wait_ns, flush_wait_ns, acq_wait_ns;
+    unsigned long long vc_hit, vc_new, ic_hit, pair_hit, fd_fast, vc_hashed_kb, ic_hashed_kb;
+    unsigned spv_opt_n;
+    unsigned long long spv_opt_in_kb, spv_opt_out_kb;
 } rsx_vk_android_stats;
 void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out);
 

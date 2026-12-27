@@ -492,6 +492,10 @@ void rsx_draw_engine_tex_pressure(unsigned long long limit_bytes);
 void rsx_draw_engine_tex_dropped(unsigned long long* n, unsigned long long* bytes);
 void rsx_draw_engine_cache_stats(unsigned* vc_entries, unsigned long long* vc_bytes,
                                  unsigned* ic_entries, unsigned long long* ic_bytes);
+void rsx_draw_engine_perf_stats(unsigned long long* vc_hit, unsigned long long* vc_new,
+                                unsigned long long* ic_hit, unsigned long long* pair_hit,
+                                unsigned long long* fd_fast, unsigned long long* vc_hashed_kb,
+                                unsigned long long* ic_hashed_kb);
 
 /* One FIFO method, with its subchannel bits still on: the engine masks them
  * out itself, as rsx_live_draw_method (6902-6976) does, because a title whose

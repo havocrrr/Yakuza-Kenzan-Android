@@ -159,6 +159,19 @@ static int vp_cc_rpcs3(void)
     if (on < 0) { const char* e = getenv("PS3RECOMP_VP_CC_RPCS3"); on = !(e && e[0] == '0'); }
     return on;
 }
+static int vp_fastmul_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("PS3RECOMP_VP_FASTMUL");
+#ifdef __ANDROID__
+        on = !(e && e[0] == '0');
+#else
+        on = (e && e[0] != '0') ? 1 : 0;
+#endif
+    }
+    return on && !s_vp_precise;
+}
 void rsx_vp_set_precise(int on) { s_vp_precise = on != 0; }
 int  rsx_vp_precise(void) { return s_vp_precise; }
 
@@ -743,13 +756,13 @@ static int rsx_vp_decompile_impl(
             char rhs[256];
             switch (sca_op) {
             case 0x01: snprintf(rhs,sizeof rhs,"%s",C); break;                /* MOV */
-            case 0x02: snprintf(rhs,sizeof rhs,"(1.0/(%s).x)",C); break;      /* RCP */
+            case 0x02: snprintf(rhs,sizeof rhs, vp_fastmul_on() ? "vp_rcp((%s).x)" : "(1.0/(%s).x)",C); break;      /* RCP */
             case 0x03: snprintf(rhs,sizeof rhs,"clamp(1.0/(%s).x, 5.42101e-20, 1.884467e19)",C); break; /* RCC */
             case 0x04: snprintf(rhs,sizeof rhs,"rsqrt(max(abs((%s).x), 1e-10))",C); break; /* RSQ */
-            case 0x05: snprintf(rhs,sizeof rhs,"exp2((%s).x)",C); break;      /* EXP */
+            case 0x05: snprintf(rhs,sizeof rhs, vp_fastmul_on() ? "exp2(clamp((%s).x, -126.0, 126.0))" : "exp2((%s).x)",C); break;      /* EXP */
             case 0x06: snprintf(rhs,sizeof rhs,"log2(max(abs((%s).x), 1e-10))",C); break; /* LOG */
             case 0x0D: snprintf(rhs,sizeof rhs,"log2(max(abs((%s).x), 1e-10))",C); break; /* LG2 */
-            case 0x0E: snprintf(rhs,sizeof rhs,"exp2((%s).x)",C); break;      /* EX2 */
+            case 0x0E: snprintf(rhs,sizeof rhs, vp_fastmul_on() ? "exp2(clamp((%s).x, -126.0, 126.0))" : "exp2((%s).x)",C); break;      /* EX2 */
             case 0x0F: snprintf(rhs,sizeof rhs,"sin((%s).x)",C); break;       /* SIN */
             case 0x10: snprintf(rhs,sizeof rhs,"cos((%s).x)",C); break;       /* COS */
             case 0x07: /* LIT: (1, max(s.x,0), s.x>0 ? 2^(s.w*log2(max(s.y,eps))) : 0, 1) */
@@ -848,7 +861,13 @@ static int rsx_vp_decompile_impl(
         /* Scalar logic per component: glslang's HLSL front end (the Metal
          * path) does not take || on vectors. */
         );
-    if (!s_vp_precise)
+    if (!s_vp_precise && vp_fastmul_on())
+        emit(&o,
+        "float vp_rcp(float x) { return (abs(x) < 1e-18) ? ((x < 0.0) ? -1e18 : 1e18) : (1.0 / x); }\n"
+        "float4 vp_mul(float4 a, float4 b) { return a * b; }\n"
+        "float vp_dot3(float4 a, float4 b) { return dot(a.xyz, b.xyz); }\n"
+        "float vp_dot4(float4 a, float4 b) { return dot(a, b); }\n");
+    else if (!s_vp_precise)
         emit(&o,
         "float vp_mul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }\n"
         "float4 vp_mul(float4 a, float4 b) { return float4(vp_mul1(a.x, b.x), vp_mul1(a.y, b.y),"

@@ -795,7 +795,21 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         }
         size_t read_size = (size_t)set->fileSize;
         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
+        extern void (*g_vm_host_io_hook)(uint32_t ea, uint32_t len, int end);
+        void (*const io_hook)(uint32_t, uint32_t, int) = g_vm_host_io_hook;
+        int hooked = 0;
+        uint32_t hook_ea = 0;
+        if (io_hook && read_size && vm_base && set->fileBuf) {
+            const uintptr_t p = (uintptr_t)set->fileBuf;
+            const uintptr_t base = (uintptr_t)vm_base;
+            if (p >= base && p - base < 0x100000000ull && read_size <= 0xFFFFFFFFull) {
+                hook_ea = (uint32_t)(p - base);
+                io_hook(hook_ea, (uint32_t)read_size, 0);
+                hooked = 1;
+            }
+        }
         size_t got = read_size ? fread(set->fileBuf, 1, read_size, fp) : 0;
+        if (hooked) io_hook(hook_ea, (uint32_t)read_size, 1);
         int failed = ferror(fp);
         if (fclose(fp) != 0) failed = 1;
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)got;

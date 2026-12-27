@@ -280,14 +280,27 @@ static void wt_segv(int sig, siginfo_t* si, void* uc)
     const uint32_t P = (uint32_t)((a - base) >> WT_SHIFT);
     const char st = __atomic_load_n(&s_prot[P], __ATOMIC_SEQ_CST);
     if (!(st & 2)) { wt_chain(sig, si, uc); return; }        /* never ours */
-    if (mprotect(vm_base + ((size_t)P << WT_SHIFT), WT_PAGE, PROT_READ | PROT_WRITE) != 0) {
-        static const char msg[] = "[wtrack] mprotect RW failed in SIGSEGV handler\n";
-        if (write(2, msg, sizeof(msg) - 1) < 0) {}
-        wt_chain(sig, si, uc);
-        return;
-    }
     __atomic_fetch_add(&s_ver[P], 1, __ATOMIC_SEQ_CST);
-    __atomic_fetch_and(&s_prot[P], (char)~1, __ATOMIC_SEQ_CST);
+    uint32_t L = P, R = P;
+    if (mprotect(vm_base + ((size_t)P << WT_SHIFT), WT_PAGE, PROT_READ | PROT_WRITE) != 0) {
+        L = P;
+        while (L > 0 && (__atomic_load_n(&s_prot[L - 1u], __ATOMIC_ACQUIRE) & 1)) L--;
+        R = P;
+        while (R + 1u < WT_PAGES && (__atomic_load_n(&s_prot[R + 1u], __ATOMIC_ACQUIRE) & 1)) R++;
+        for (uint32_t k = L; k <= R; k++)
+            if (k != P) __atomic_fetch_add(&s_ver[k], 1, __ATOMIC_SEQ_CST);
+        if (mprotect(vm_base + ((size_t)L << WT_SHIFT), (size_t)(R - L + 1u) << WT_SHIFT,
+                     PROT_READ | PROT_WRITE) != 0) {
+            static const char msg[] = "[wtrack] mprotect RW failed in SIGSEGV handler\n";
+            if (write(2, msg, sizeof(msg) - 1) < 0) {}
+            wt_chain(sig, si, uc);
+            return;
+        }
+    }
+    for (uint32_t k = L; k <= R; k++) {
+        __atomic_fetch_add(&s_ver[k], 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_and(&s_prot[k], (char)~1, __ATOMIC_SEQ_CST);
+    }
     __atomic_fetch_add(&s_faults, 1, __ATOMIC_RELAXED);
     const uint32_t f = (uint32_t)s_frame;
     if (s_lastf[P] && f - s_lastf[P] <= s_hot_gap) {
@@ -312,11 +325,7 @@ int rsx_wt_mode(void)
 {
     if (__builtin_expect(s_mode >= 0, 1)) return s_mode;
     const char* e = getenv("PS3RECOMP_WTRACK");
-#ifdef __ANDROID__
-    int m = e ? atoi(e) : 0;
-#else
     int m = e ? atoi(e) : 1;
-#endif
     { const char* g = getenv("PS3RECOMP_WTRACK_HOT_GAP"); if (g && *g) { long v = atol(g); s_hot_gap = v < 1 ? 1u : v > 240 ? 240u : (uint32_t)v; } }
     if (m < 0 || m > 2) m = 1;
     if (m && vm_base && sysconf(_SC_PAGESIZE) == (long)WT_PAGE) {

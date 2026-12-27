@@ -251,10 +251,10 @@ extern u32 ppu_vm_size;
 #define ENG_MAX_VTEXTURES  64
 #ifdef __ANDROID__
 #define ENG_MAX_PIPELINES  8192
-#define ENG_VC_SIZE        16384u
-#define ENG_IC_SIZE        8192u
-#define ENG_VC_BUDGET      (24ull << 20)
-#define ENG_IC_BUDGET      (8ull << 20)
+#define ENG_VC_SIZE        32768u
+#define ENG_IC_SIZE        16384u
+#define ENG_VC_BUDGET      (128ull << 20)
+#define ENG_IC_BUDGET      (32ull << 20)
 #else
 #define ENG_MAX_PIPELINES  32768   /* (rsx5) was 8192: the opening fight alone builds ~1200; pipelines are never evicted */
 #define ENG_VC_SIZE        65536u
@@ -3183,6 +3183,8 @@ static u64 ds_vc_lazy, ds_ic_lazy, ds_pair_hit, ds_pair_miss;   /* (rsx-vtx) */
 static u32 s_ic_used;
 static u64 s_ic_bytes;
 static u64 ds_ic_hit, ds_ic_miss, ds_ic_new, ds_ic_hashed;
+static u64 s_perf_vc_hit, s_perf_vc_new, s_perf_ic_hit, s_perf_pair_hit;
+static u64 s_perf_vc_hashed, s_perf_ic_hashed, s_fd_total_fast;
 static u32 s_vc_used;
 static u64 s_vc_bytes;
 void rsx_draw_engine_cache_stats(unsigned* vc_entries, unsigned long long* vc_bytes,
@@ -3192,6 +3194,19 @@ void rsx_draw_engine_cache_stats(unsigned* vc_entries, unsigned long long* vc_by
     if (vc_bytes) *vc_bytes = s_vc_bytes;
     if (ic_entries) *ic_entries = s_ic_used;
     if (ic_bytes) *ic_bytes = s_ic_bytes;
+}
+void rsx_draw_engine_perf_stats(unsigned long long* vc_hit, unsigned long long* vc_new,
+                                unsigned long long* ic_hit, unsigned long long* pair_hit,
+                                unsigned long long* fd_fast, unsigned long long* vc_hashed_kb,
+                                unsigned long long* ic_hashed_kb)
+{
+    if (vc_hit) *vc_hit = __atomic_load_n(&s_perf_vc_hit, __ATOMIC_RELAXED);
+    if (vc_new) *vc_new = __atomic_load_n(&s_perf_vc_new, __ATOMIC_RELAXED);
+    if (ic_hit) *ic_hit = __atomic_load_n(&s_perf_ic_hit, __ATOMIC_RELAXED);
+    if (pair_hit) *pair_hit = __atomic_load_n(&s_perf_pair_hit, __ATOMIC_RELAXED);
+    if (fd_fast) *fd_fast = __atomic_load_n(&s_fd_total_fast, __ATOMIC_RELAXED);
+    if (vc_hashed_kb) *vc_hashed_kb = __atomic_load_n(&s_perf_vc_hashed, __ATOMIC_RELAXED) >> 10;
+    if (ic_hashed_kb) *ic_hashed_kb = __atomic_load_n(&s_perf_ic_hashed, __ATOMIC_RELAXED) >> 10;
 }
 static int eng_ds_enabled(void);
 static u64 eng_ds_now(void);
@@ -5440,6 +5455,7 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
     for (u32 k = 0; k < nm; k++) {
         c = eng_hash_span(ms[k], mn[k], c);
         ds_vc_hashed += mn[k];
+        s_perf_vc_hashed += mn[k];
     }
     if (wt_clean) {                               /* shadow mode */
         if (c != e->wt_content) { rsx_wt_report_miss("vertices", ms[0], (size_t)mn[0]); e->wt_ok = 0; }
@@ -5451,6 +5467,7 @@ static eng_vc_entry* eng_vc_probe(const rsx_vertex_layout_plan* layout, u64* con
 
 /* After a fetch: a second sighting of the same bytes in a later frame makes
  * the decoded vertices persistent; changed bytes drop them. */
+static u32 s_vc_evict_fail_frame;
 static void eng_vc_after_fetch(eng_vc_entry* e, u64 content, u32 stride)
 {
     const u32 bytes = dc.n_refs * stride;
@@ -5463,16 +5480,18 @@ static void eng_vc_after_fetch(eng_vc_entry* e, u64 content, u32 stride)
     }
     if (e->seen && e->content == content && e->seen_frame != g.frames) {
         if (!e->vbuf) {
-            while (s_vc_bytes + bytes > ENG_VC_BUDGET) {      /* evict the stale */
-                u32 tries = 0;
-                for (; tries < ENG_VC_SIZE; tries++, s_vc_cursor = (s_vc_cursor + 1) & (ENG_VC_SIZE - 1u))
-                    if (s_vc[s_vc_cursor].vbuf && s_vc[s_vc_cursor].last_frame + 2 < g.frames) break;
-                if (tries == ENG_VC_SIZE) break;
-                eng_vc_drop(&s_vc[s_vc_cursor]);
+            if (s_vc_bytes + bytes > ENG_VC_BUDGET && s_vc_evict_fail_frame != g.frames) {
+                while (s_vc_bytes + bytes > ENG_VC_BUDGET) {      /* evict the stale */
+                    u32 tries = 0;
+                    for (; tries < ENG_VC_SIZE; tries++, s_vc_cursor = (s_vc_cursor + 1) & (ENG_VC_SIZE - 1u))
+                        if (s_vc[s_vc_cursor].vbuf && s_vc[s_vc_cursor].last_frame + 2 < g.frames) break;
+                    if (tries == ENG_VC_SIZE) { s_vc_evict_fail_frame = g.frames; break; }
+                    eng_vc_drop(&s_vc[s_vc_cursor]);
+                }
             }
             if (s_vc_bytes + bytes <= ENG_VC_BUDGET) {
                 e->vbuf = g.be->vbuf_create(g.be->user, dc.verts, bytes);
-                if (e->vbuf) { e->bytes = bytes; e->n = dc.n_refs; e->stride = stride; s_vc_bytes += bytes; ds_vc_new++;
+                if (e->vbuf) { e->bytes = bytes; e->n = dc.n_refs; e->stride = stride; s_vc_bytes += bytes; ds_vc_new++; s_perf_vc_new++;
                                e->wbox_ok = s_wide_box && eng_pos_box(dc.verts, &dc.layout, dc.n_refs, e->wbox); }   /* (dofov) */
             }
         }
@@ -5683,6 +5702,7 @@ static eng_ic_entry* eng_ic_probe(const rsx_dsp_index_array* ia, u32 ia_loc, int
         const u64 bytes = (u64)dc.idx[b].count * esz;
         c = eng_hash_span(runs[b], bytes, c);
         ds_ic_hashed += bytes;
+        s_perf_ic_hashed += bytes;
     }
     if (wt_clean) {                               /* shadow mode */
         if (c != e->wt_content) { rsx_wt_report_miss("indices", eng_guest_ptr(NULL, ia_loc, ia->offset, 4), 4); e->wt_ok = 0; }
@@ -5705,6 +5725,7 @@ static int eng_ic_cuts_on(void)
     static int on = -1; if (on < 0) { const char* e = getenv("PS3RECOMP_ENG_IC_CUTS"); on = !(e && e[0] == '0'); }
     return on;
 }
+static u32 s_ic_evict_fail_frame;
 static void eng_ic_after_draw(eng_ic_entry* e, u64 content, u32 n_draw)
 {
     if (e->skip_until > g.frames) return;
@@ -5715,12 +5736,12 @@ static void eng_ic_after_draw(eng_ic_entry* e, u64 content, u32 n_draw)
     }
     if (e->seen && e->content == content && e->seen_frame != g.frames) {
         if (!e->ibuf && s_ic_ranged && (!dc.n_cuts || eng_ic_cuts_on()) && dc.refs_remapped && dc.n_refs &&
-            s_ic_bytes + (u64)n_draw * 4u > ENG_IC_BUDGET) {
+            s_ic_bytes + (u64)n_draw * 4u > ENG_IC_BUDGET && s_ic_evict_fail_frame != g.frames) {
             while (s_ic_bytes + (u64)n_draw * 4u > ENG_IC_BUDGET) {
                 u32 tries = 0;
                 for (; tries < ENG_IC_SIZE; tries++, s_ic_cursor = (s_ic_cursor + 1u) & (ENG_IC_SIZE - 1u))
                     if (s_ic[s_ic_cursor].ibuf && s_ic[s_ic_cursor].last_frame + 2 < g.frames) break;
-                if (tries == ENG_IC_SIZE) break;
+                if (tries == ENG_IC_SIZE) { s_ic_evict_fail_frame = g.frames; break; }
                 eng_ic_drop(&s_ic[s_ic_cursor]);
             }
             if (s_ic_bytes + (u64)n_draw * 4u > ENG_IC_BUDGET)
@@ -5917,6 +5938,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                     dc.vbuf = pv->vbuf; dc.vbuf_hit = 1; dc.n_verts = dc.n_refs; dc.vce = pv;
                     e->last_frame = g.frames;
                     s_ic_hit = 1; ds_ic_hit++; ds_vc_hit++; ds_pair_hit++;
+                    s_perf_ic_hit++; s_perf_vc_hit++; s_perf_pair_hit++;
                     s_dl_pv = pv; s_dl_psig = psig;   /* (rnd1) PS3RECOMP_ENG_DELTA */
                     if (eng_ds_enabled()) { ds.refs += dc.n_source_refs; ds.uniq += dc.n_refs; }
                     return;
@@ -5952,6 +5974,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
                 e->last_frame = g.frames;
                 if (psig) eng_pair_note(e, ve, psig, pxgen);
                 s_ic_hit = 1; ds_ic_hit++; ds_vc_hit++;
+                s_perf_ic_hit++; s_perf_vc_hit++;
                 if (eng_ds_enabled()) { ds.refs += dc.n_source_refs; ds.uniq += dc.n_refs; }
                 return;
             }
@@ -6084,6 +6107,7 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
             dc.vce = ve;   /* (dofov) */
             dc.n_verts = dc.n_refs;
             ds_vc_hit++;
+            s_perf_vc_hit++;
             if (dso) { t1 = eng_ds_now(); ds.ns_fetch += t1 - t0;
                        ds.refs += dc.n_source_refs; ds.uniq += dc.n_refs; }
             return;
@@ -9522,7 +9546,7 @@ u32 rsx_draw_engine_readback_center(void)
 
 void rsx_draw_engine_trim_memory(int aggressive, unsigned* out_tex, unsigned* out_vb, unsigned* out_ib)
 {
-    const u32 age = aggressive ? 2u : 4u;
+    const u32 age = aggressive ? 15u : 120u;
     unsigned n_tex = 0, n_vb = 0, n_ib = 0;
     for (u32 i = g.n_textures; i > 0; i--) {
         const u32 idx = i - 1u;

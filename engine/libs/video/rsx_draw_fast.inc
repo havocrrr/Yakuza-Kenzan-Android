@@ -254,6 +254,7 @@ static void fd_draw(u32 prim, rsx_topology topology, const rsx_vertex_layout_pla
         g.zdepths[zslot].snapshot_rgba_valid = 0; g.zdepths[zslot].crop_valid = 0;
     }
     s_fdn.fast++;
+    s_fd_total_fast++;
     dl_end();
 }
 

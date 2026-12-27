@@ -3480,11 +3480,19 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
             atomic_thread_fence(memory_order_release);
             vm_write32(GCM_CONTROL_GUEST_ADDR + 0, io_cur);      /* put = current */
             int fs = 0;
+#ifdef _WIN32
             for (; fs < 2000 && gcm_ea2io(g_gcm_fifo_drained_ea) != io_cur; fs++) Sleep(1);
             if (s_recdbg || fs >= 100)
                 fprintf(stderr, "[kz-flush] put %05X -> %05X: waited %d ms, drained=%05X getoff=%05X%s\n",
                         vm_read32(GCM_CONTROL_GUEST_ADDR + 4), io_cur, fs, gcm_ea2io(g_gcm_fifo_drained_ea), s_fifo_getoff,
                         fs >= 2000 ? " TIMEOUT" : "");
+#else
+            for (; fs < 20000 && gcm_ea2io(g_gcm_fifo_drained_ea) != io_cur; fs++) usleep(100);
+            if (s_recdbg || fs >= 1000)
+                fprintf(stderr, "[kz-flush] put %05X -> %05X: waited %.1f ms, drained=%05X getoff=%05X%s\n",
+                        vm_read32(GCM_CONTROL_GUEST_ADDR + 4), io_cur, fs * 0.1, gcm_ea2io(g_gcm_fifo_drained_ea), s_fifo_getoff,
+                        fs >= 20000 ? " TIMEOUT" : "");
+#endif
         }
     }
     if (io_begin != 0xFFFFFFFFu) {
@@ -3500,8 +3508,13 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
     /* Wait (bounded ~2s) for the walker to consume the tail + take the jump so
      * no commands are lost; a stalled ticker degrades to dropped commands. */
     int spins = 0;
+#ifdef _WIN32
     while (g_gcm_fifo_drained_ea != begin && spins < 2000) { Sleep(1); spins++; }
     if (spins >= 2000) {
+#else
+    while (g_gcm_fifo_drained_ea != begin && spins < 20000) { usleep(100); spins++; }
+    if (spins >= 20000) {
+#endif
         static int warned = 0;
         if (PS3_LOG_FIRST(warned, 4))
             printf("[cellGcmSys] fifo recycle: drain stalled (drained=0x%08X begin=0x%08X)\n",

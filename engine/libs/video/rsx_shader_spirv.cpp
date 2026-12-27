@@ -32,6 +32,11 @@
 #include <mutex>
 #endif
 
+#if defined(PS3RECOMP_HAVE_SPIRV_TOOLS_OPT)
+#include <spirv-tools/optimizer.hpp>
+#include <atomic>
+#endif
+
 #include <vector>
 
 namespace {
@@ -139,10 +144,87 @@ void android_purge_after_glslang()
 }
 #endif
 
+#if defined(PS3RECOMP_HAVE_SPIRV_TOOLS_OPT)
+std::atomic<unsigned> g_spv_opt_count{0};
+std::atomic<unsigned long long> g_spv_opt_in_words{0};
+std::atomic<unsigned long long> g_spv_opt_out_words{0};
+
+bool spirv_opt_enabled()
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("PS3RECOMP_SPIRV_OPT");
+        on = !(e && e[0] == '0');
+        if (on)
+            fprintf(stderr, "[RSX spirv] SPIRV-Tools optimizer active (HLSL legalization + opt passes)\n");
+        else
+            fprintf(stderr, "[RSX spirv] SPIRV-Tools optimizer disabled (PS3RECOMP_SPIRV_OPT=0)\n");
+    }
+    return on != 0;
+}
+
+void optimize_hlsl_spirv(std::vector<unsigned int>& spirv)
+{
+    if (!spirv_opt_enabled() || spirv.size() < 5 || spirv[0] != 0x07230203u) return;
+    const size_t in_words = spirv.size();
+    spvtools::Optimizer opt(SPV_ENV_VULKAN_1_0);
+    opt.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
+    opt.RegisterPass(spvtools::CreateStripDebugInfoPass());
+    opt.RegisterPass(spvtools::CreateWrapOpKillPass());
+    opt.RegisterPass(spvtools::CreateDeadBranchElimPass());
+    opt.RegisterPass(spvtools::CreateMergeReturnPass());
+    opt.RegisterPass(spvtools::CreateInlineExhaustivePass());
+    opt.RegisterPass(spvtools::CreateEliminateDeadFunctionsPass());
+    opt.RegisterPass(spvtools::CreateScalarReplacementPass(100));
+    opt.RegisterPass(spvtools::CreateLocalAccessChainConvertPass());
+    opt.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+    opt.RegisterPass(spvtools::CreateLocalSingleStoreElimPass());
+    opt.RegisterPass(spvtools::CreateSimplificationPass());
+    opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
+    opt.RegisterPass(spvtools::CreateVectorDCEPass());
+    opt.RegisterPass(spvtools::CreateDeadInsertElimPass());
+    opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
+    opt.RegisterPass(spvtools::CreateDeadBranchElimPass());
+    opt.RegisterPass(spvtools::CreateBlockMergePass());
+    opt.RegisterPass(spvtools::CreateLocalMultiStoreElimPass());
+    opt.RegisterPass(spvtools::CreateIfConversionPass());
+    opt.RegisterPass(spvtools::CreateSimplificationPass());
+    opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
+    opt.RegisterPass(spvtools::CreateVectorDCEPass());
+    opt.RegisterPass(spvtools::CreateDeadInsertElimPass());
+    opt.RegisterPass(spvtools::CreateRedundancyEliminationPass());
+    opt.RegisterPass(spvtools::CreateAggressiveDCEPass());
+    opt.RegisterPass(spvtools::CreateCFGCleanupPass());
+    opt.RegisterPass(spvtools::CreateCompactIdsPass());
+    spvtools::OptimizerOptions opt_opts;
+    opt_opts.set_run_validator(false);
+    std::vector<unsigned int> out;
+    if (opt.Run(spirv.data(), spirv.size(), &out, opt_opts) && !out.empty()) {
+        g_spv_opt_count.fetch_add(1u, std::memory_order_relaxed);
+        g_spv_opt_in_words.fetch_add(in_words, std::memory_order_relaxed);
+        g_spv_opt_out_words.fetch_add(out.size(), std::memory_order_relaxed);
+        spirv.swap(out);
+    }
+}
+#endif
+
 } // namespace
 
 extern "C" void rsx_spirv_set_nan_preserve(int on) { g_nan_preserve = on ? 1 : 0; }
 extern "C" void rsx_spirv_set_denorm(int mode) { g_denorm = (mode == 1 || mode == 2) ? mode : 0; }
+extern "C" void rsx_spirv_opt_stats(unsigned* out_count, unsigned long long* out_in_kb,
+                                    unsigned long long* out_out_kb)
+{
+#if defined(PS3RECOMP_HAVE_SPIRV_TOOLS_OPT)
+    if (out_count) *out_count = g_spv_opt_count.load(std::memory_order_relaxed);
+    if (out_in_kb) *out_in_kb = (g_spv_opt_in_words.load(std::memory_order_relaxed) * 4ull) >> 10;
+    if (out_out_kb) *out_out_kb = (g_spv_opt_out_words.load(std::memory_order_relaxed) * 4ull) >> 10;
+#else
+    if (out_count) *out_count = 0;
+    if (out_in_kb) *out_in_kb = 0;
+    if (out_out_kb) *out_out_kb = 0;
+#endif
+}
 
 extern "C" int rsx_hlsl_to_spirv_available(void) { return 1; }
 
@@ -210,8 +292,13 @@ extern "C" int rsx_hlsl_to_spirv(const char* hlsl, int stage,
                 std::vector<unsigned int> spirv;
                 spv::SpvBuildLogger logger;
                 glslang::SpvOptions opts;
+                opts.generateDebugInfo = false;
+                opts.stripDebugInfo = true;
                 opts.disableOptimizer = false;     /* run the HLSL legalization passes */
                 glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &logger, &opts);
+#if defined(PS3RECOMP_HAVE_SPIRV_TOOLS_OPT)
+                optimize_hlsl_spirv(spirv);
+#endif
                 if (spirv.empty()) {
                     put_log(log, log_size, "SPIR-V generation", logger.getAllMessages().c_str());
                     rc = -1;
@@ -318,6 +405,13 @@ extern "C" int rsx_glsl_to_spirv(const char* glsl, int stage,
 
 extern "C" void rsx_spirv_set_nan_preserve(int on) { (void)on; }
 extern "C" void rsx_spirv_set_denorm(int mode) { (void)mode; }
+extern "C" void rsx_spirv_opt_stats(unsigned* out_count, unsigned long long* out_in_kb,
+                                    unsigned long long* out_out_kb)
+{
+    if (out_count) *out_count = 0;
+    if (out_in_kb) *out_in_kb = 0;
+    if (out_out_kb) *out_out_kb = 0;
+}
 
 extern "C" int rsx_hlsl_to_spirv_available(void) { return 0; }
 

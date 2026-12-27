@@ -623,6 +623,10 @@ struct rsx_vk_android_stats {
     unsigned dsets, dead_img, dead_fb, dead_vb;
     unsigned scalar_fp, scalar_vp, scalar_regs;
     unsigned pipes_live, pipes_big, pipes_evicted;
+    unsigned long long presents, gpu_wait_ns, flush_wait_ns, acq_wait_ns;
+    unsigned long long vc_hit, vc_new, ic_hit, pair_hit, fd_fast, vc_hashed_kb, ic_hashed_kb;
+    unsigned spv_opt_n;
+    unsigned long long spv_opt_in_kb, spv_opt_out_kb;
 };
 extern "C" void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out);
 
@@ -781,6 +785,40 @@ static void kz_android_log_mem(unsigned elapsed, const char* tag, const kz_memin
             vk.tex_entries, vk.tex_mb, vk.tex_dropped,
             vk.vc_entries, vk.vc_mb, vk.ic_entries, vk.ic_mb,
             vk.flushes, vk.draws, vk.dsets, vk.dead_img, vk.dead_fb, vk.dead_vb);
+    {
+        static unsigned s_prev_elapsed;
+        static int s_perf_inited;
+        static unsigned long long s_p_pres, s_p_gpu, s_p_fl, s_p_acq, s_p_dr, s_p_fln;
+        static unsigned long long s_p_vch, s_p_vcn, s_p_ich, s_p_prh, s_p_fd, s_p_vhk, s_p_ihk;
+        if (s_perf_inited && elapsed > s_prev_elapsed) {
+            const double dt_s = (double)(elapsed - s_prev_elapsed);
+            const unsigned long long dpr = vk.presents - s_p_pres;
+            const unsigned long long ddr = vk.draws - s_p_dr;
+            const unsigned long long dfln = vk.flushes - s_p_fln;
+            const double fps = dpr / dt_s;
+            const double ms_fr = dpr ? (dt_s * 1000.0 / (double)dpr) : 0.0;
+            const double gpu_ms = dpr ? ((double)(vk.gpu_wait_ns - s_p_gpu) / 1e6 / (double)dpr) : 0.0;
+            const double fl_ms = dpr ? ((double)(vk.flush_wait_ns - s_p_fl) / 1e6 / (double)dpr) : 0.0;
+            const double acq_ms = dpr ? ((double)(vk.acq_wait_ns - s_p_acq) / 1e6 / (double)dpr) : 0.0;
+            const double dr_fr = dpr ? ((double)ddr / (double)dpr) : 0.0;
+            const double fl_fr = dpr ? ((double)dfln / (double)dpr) : 0.0;
+            fprintf(stderr,
+                    "[kzperf] %us fr=%llu(%.1ffps) ms/fr=%.1f gpu=%.1f fl=%.1f acq=%.1f "
+                    "dr/fr=%.0f fl/fr=%.2f vcH=%llu(+%llu) icH=%llu prH=%llu fd=%llu "
+                    "hKB=%llu+%llu spv=%u(%llu->%lluKB)\n",
+                    elapsed, dpr, fps, ms_fr, gpu_ms, fl_ms, acq_ms, dr_fr, fl_fr,
+                    vk.vc_hit - s_p_vch, vk.vc_new - s_p_vcn,
+                    vk.ic_hit - s_p_ich, vk.pair_hit - s_p_prh, vk.fd_fast - s_p_fd,
+                    vk.vc_hashed_kb - s_p_vhk, vk.ic_hashed_kb - s_p_ihk,
+                    vk.spv_opt_n, vk.spv_opt_in_kb, vk.spv_opt_out_kb);
+        }
+        s_perf_inited = 1;
+        s_prev_elapsed = elapsed;
+        s_p_pres = vk.presents; s_p_gpu = vk.gpu_wait_ns; s_p_fl = vk.flush_wait_ns; s_p_acq = vk.acq_wait_ns;
+        s_p_dr = vk.draws; s_p_fln = vk.flushes;
+        s_p_vch = vk.vc_hit; s_p_vcn = vk.vc_new; s_p_ich = vk.ic_hit; s_p_prh = vk.pair_hit;
+        s_p_fd = vk.fd_fast; s_p_vhk = vk.vc_hashed_kb; s_p_ihk = vk.ic_hashed_kb;
+    }
     fflush(stderr);
 }
 
@@ -913,30 +951,30 @@ static void* kz_android_watchdog_thread(void*)
         int logged_mem = 0;
 
         const long gpu_kb = mi.kgsl_kb > 0 ? mi.kgsl_kb : mi.gpu_total_kb;
-        if ((mi.avail_kb > 0 && mi.avail_kb < 750000) ||
-            (mi.swap_free_kb >= 0 && mi.swap_free_kb < 262144) ||
-            (gpu_kb > 1300000)) {
-            if (!last_trim_crit || elapsed - last_trim_crit >= 2) {
+        if ((mi.avail_kb > 0 && mi.avail_kb < 450000) ||
+            (mi.swap_free_kb >= 0 && mi.swap_free_kb < 200000) ||
+            (gpu_kb > 2150000)) {
+            if (!last_trim_crit || elapsed - last_trim_crit >= 3) {
                 last_trim_crit = elapsed;
                 rsx_vulkan_request_trim_memory(15);
                 kz_android_purge_heap(1);
             }
-            if (!last_crit_log || elapsed - last_crit_log >= 2) {
+            if (!last_crit_log || elapsed - last_crit_log >= 3) {
                 last_crit_log = elapsed;
                 kz_android_log_mem(elapsed, "low-crit", mi, &last_vsz_kb, &last_avail_kb);
                 logged_mem = 1;
-                if (!last_maps_log || elapsed - last_maps_log >= 2) {
+                if (!last_maps_log || elapsed - last_maps_log >= 3) {
                     last_maps_log = elapsed;
                     kz_android_log_maps(elapsed, "low-crit");
                 }
             }
-        } else if ((mi.avail_kb > 0 && mi.avail_kb < 1100000) || (gpu_kb > 900000)) {
-            if (!last_trim_warn || elapsed - last_trim_warn >= 3) {
+        } else if ((mi.avail_kb > 0 && mi.avail_kb < 750000) || (gpu_kb > 1650000)) {
+            if (!last_trim_warn || elapsed - last_trim_warn >= 10) {
                 last_trim_warn = elapsed;
                 rsx_vulkan_request_trim_memory(10);
                 kz_android_purge_heap(0);
             }
-            if (!last_warn_log || elapsed - last_warn_log >= 3) {
+            if (!last_warn_log || elapsed - last_warn_log >= 10) {
                 last_warn_log = elapsed;
                 kz_android_log_mem(elapsed, "low-warn", mi, &last_vsz_kb, &last_avail_kb);
                 logged_mem = 1;
