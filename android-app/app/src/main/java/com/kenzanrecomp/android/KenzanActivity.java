@@ -221,6 +221,9 @@ public class KenzanActivity extends SDLActivity {
         setEnv("PS3RECOMP_VK_PIPE_ASYNC", "1");
         setEnv("PS3RECOMP_VK_PIPE_HOLD_MS", "0");
         setEnv("PS3RECOMP_VK_PIPE_THREADS", "1");
+        setEnv("PS3RECOMP_VP_PRECISE", "0");
+        setEnv("PS3RECOMP_VK_PIPE_PREWARM", "0");
+        setEnv("PS3RECOMP_VK_PIPE_RECIPES", "0");
         setEnv("KZ_INI", new File(baseExt, "kenzan.ini").getAbsolutePath());
         setEnv("PS3_INPUT_MAP", new File(baseExt, "input.toml").getAbsolutePath());
         setEnv("PS3_LOOSE_MODS_DIR", mods.getAbsolutePath());

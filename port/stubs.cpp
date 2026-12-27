@@ -622,6 +622,7 @@ struct rsx_vk_android_stats {
     unsigned long long flushes, draws;
     unsigned dsets, dead_img, dead_fb, dead_vb;
     unsigned scalar_fp, scalar_vp, scalar_regs;
+    unsigned pipes_live, pipes_big, pipes_evicted;
 };
 extern "C" void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out);
 
@@ -640,6 +641,7 @@ static void kz_android_purge_heap(int aggressive)
 struct kz_meminfo {
     long total_kb, free_kb, avail_kb, cached_kb, sunreclaim_kb, slab_kb;
     long pagetables_kb, shmem_kb, swap_total_kb, swap_free_kb, cma_free_kb;
+    long kgsl_kb, gpu_total_kb;
     char vendor[192];
 };
 
@@ -649,6 +651,7 @@ static void kz_android_read_meminfo_full(kz_meminfo* out)
     out->total_kb = out->free_kb = out->avail_kb = out->cached_kb = -1;
     out->sunreclaim_kb = out->slab_kb = out->pagetables_kb = -1;
     out->shmem_kb = out->swap_total_kb = out->swap_free_kb = out->cma_free_kb = -1;
+    out->kgsl_kb = out->gpu_total_kb = -1;
     size_t vlen = 0;
     if (FILE* mf = fopen("/proc/meminfo", "r")) {
         char line[192];
@@ -670,6 +673,8 @@ static void kz_android_read_meminfo_full(kz_meminfo* out)
             else if (val > 0 && (!strncmp(key, "Kgsl", 4) || !strncmp(key, "Gpu", 3) ||
                                  !strncmp(key, "Ion", 3) || !strncmp(key, "Dma", 3) ||
                                  !strncmp(key, "Rbin", 4))) {
+                if (!strcmp(key, "KgslShmemUsage")) out->kgsl_kb = val;
+                else if (!strcmp(key, "GpuTotal")) out->gpu_total_kb = val;
                 if (vlen + 48 < sizeof out->vendor) {
                     int w = snprintf(out->vendor + vlen, sizeof out->vendor - vlen,
                                      "%s%s=%ldMB", vlen ? " " : "", key, val >> 10);
@@ -767,11 +772,11 @@ static void kz_android_log_mem(unsigned elapsed, const char* tag, const kz_memin
             mi.vendor);
     fprintf(stderr,
             "[kzvk] %us GPU=%uMB(pk=%uMB n=%u f=%u l=%u) ts=%uMB(%u) vb=%uMB(%uchk,%u) "
-            "ar=%uMB pipes=%u+%u(smod=%u,sc=%u+%u/%u) scm=%uKB fb=%u tex=%u(%uMB,drp=%llu) "
+            "ar=%uMB pipes=%u+%u(live=%u,big=%u,ev=%u,smod=%u,sc=%u+%u/%u) scm=%uKB fb=%u tex=%u(%uMB,drp=%llu) "
             "vc=%u(%uMB) ic=%u(%uMB) fl=%llu dr=%llu ds=%u dead=%u/%u/%u\n",
             elapsed, vk.gpu_mb, vk.peak_mb, vk.vram_allocs, vk.vram_fails, vk.vram_lost,
             vk.ts_blocks * 2u, vk.ts_live, vk.vb_mb, vk.vb_chunks, vk.vb_live,
-            vk.arenas_mb, vk.pipes_main, vk.pipes_bg, vk.smod_cnt,
+            vk.arenas_mb, vk.pipes_main, vk.pipes_bg, vk.pipes_live, vk.pipes_big, vk.pipes_evicted, vk.smod_cnt,
             vk.scalar_fp, vk.scalar_vp, vk.scalar_regs, vk.scm_kb, vk.fb_count,
             vk.tex_entries, vk.tex_mb, vk.tex_dropped,
             vk.vc_entries, vk.vc_mb, vk.ic_entries, vk.ic_mb,
@@ -907,7 +912,10 @@ static void* kz_android_watchdog_thread(void*)
         const long cur_vsz_kb = kz_android_read_vsz_kb();
         int logged_mem = 0;
 
-        if (mi.avail_kb > 0 && (mi.avail_kb < 650000 || (mi.swap_free_kb >= 0 && mi.swap_free_kb < 262144))) {
+        const long gpu_kb = mi.kgsl_kb > 0 ? mi.kgsl_kb : mi.gpu_total_kb;
+        if ((mi.avail_kb > 0 && mi.avail_kb < 750000) ||
+            (mi.swap_free_kb >= 0 && mi.swap_free_kb < 262144) ||
+            (gpu_kb > 1300000)) {
             if (!last_trim_crit || elapsed - last_trim_crit >= 2) {
                 last_trim_crit = elapsed;
                 rsx_vulkan_request_trim_memory(15);
@@ -922,7 +930,7 @@ static void* kz_android_watchdog_thread(void*)
                     kz_android_log_maps(elapsed, "low-crit");
                 }
             }
-        } else if (mi.avail_kb > 0 && mi.avail_kb < 900000) {
+        } else if ((mi.avail_kb > 0 && mi.avail_kb < 1100000) || (gpu_kb > 900000)) {
             if (!last_trim_warn || elapsed - last_trim_warn >= 3) {
                 last_trim_warn = elapsed;
                 rsx_vulkan_request_trim_memory(10);

@@ -1006,7 +1006,7 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("KZ_VSYNC", "1");
     set_default("PS3_RUMBLE", "0");
     set_default("PS3RECOMP_SHADOW_RES", "1");
-    set_default("PS3RECOMP_VP_PRECISE", "1");
+    set_default("PS3RECOMP_VP_PRECISE", "0");
     set_default("PS3RECOMP_RENDER_SCALE", "720p");
     set_default("PS3_NATIVE_JOBS", "0");
     set_default("PS3_NATIVE_CULL", "0");
@@ -1031,6 +1031,8 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("PS3RECOMP_VK_PIPE_ASYNC", "1");
     set_default("PS3RECOMP_VK_PIPE_HOLD_MS", "0");
     set_default("PS3RECOMP_VK_PIPE_THREADS", "1");
+    set_default("PS3RECOMP_VK_PIPE_PREWARM", "0");
+    set_default("PS3RECOMP_VK_PIPE_RECIPES", "0");
 
     const char* logdir = getenv("KZ_ANDROID_LOG_DIR");
     if (logdir && logdir[0]) {

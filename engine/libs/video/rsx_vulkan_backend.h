@@ -115,6 +115,7 @@ typedef struct rsx_vk_android_stats {
     unsigned long long flushes, draws;
     unsigned dsets, dead_img, dead_fb, dead_vb;
     unsigned scalar_fp, scalar_vp, scalar_regs;
+    unsigned pipes_live, pipes_big, pipes_evicted;
 } rsx_vk_android_stats;
 void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out);
 

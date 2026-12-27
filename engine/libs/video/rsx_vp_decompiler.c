@@ -379,42 +379,208 @@ static int rsx_vp_decompile_impl(
      * are emitted exactly as before. Targets are VP slot addresses; the slot
      * the program starts at comes from rsx_vp_set_branch_base(). */
     static u8 leader[RSX_VP_MAX_INSTR + 1];
+    static u8 reach[RSX_VP_MAX_INSTR];
+    static u16 bfs_q[RSX_VP_MAX_INSTR];
+    static u16 trace[RSX_VP_MAX_INSTR];
+    static u8 vis[RSX_VP_MAX_INSTR];
     memset(leader, 0, sizeof leader);
-    int has_flow = 0;
+    memset(reach, 0, sizeof reach);
+
+    int n_instrs = 0;
     {
-        u32 o2 = 0; int k = 0;
-        while (o2 + 16 <= max_bytes && k < RSX_VP_MAX_INSTR) {
-            const u32 e0 = rd_le(ucode + o2), e1 = rd_le(ucode + o2 + 4);
-            const u32 e2 = rd_le(ucode + o2 + 8), e3 = rd_le(ucode + o2 + 12);
-            const u32 so = (e1 >> 27) & 0x1F;
-            if (vp_is_flow(so)) {
-                has_flow = 1;
-                const u32 t = vp_branch_target(e0, e2, e3);
-                if (t < RSX_VP_MAX_INSTR) leader[t] = 1;
-                leader[k + 1] = 1;
-            }
-            k++; o2 += 16;
+        u32 o2 = 0;
+        while (o2 + 16 <= max_bytes && n_instrs < RSX_VP_MAX_INSTR) {
+            const u32 e3 = rd_le(ucode + o2 + 12);
+            n_instrs++;
+            o2 += 16;
             if (e3 & 1u) break;
         }
-        leader[0] = 1;
     }
-    int block_open = 0;
 
-    u32 off = 0; int instrs = 0;
-    while (off + 16 <= max_bytes) {
+    int has_any_flow = 0, has_dyn_flow = 0, has_call = 0;
+    if (n_instrs > 0) {
+        int qh = 0, qt = 0;
+        reach[0] = 1;
+        bfs_q[qt++] = 0;
+        while (qh < qt) {
+            const int k = bfs_q[qh++];
+            const u32 offk = (u32)k * 16u;
+            const u32 e0 = rd_le(ucode + offk + 0);
+            const u32 e1 = rd_le(ucode + offk + 4);
+            const u32 e2 = rd_le(ucode + offk + 8);
+            const u32 e3 = rd_le(ucode + offk + 12);
+            const u32 so = (e1 >> 27) & 0x1Fu;
+            const int is_end = (e3 & 1u) != 0;
+            if (!vp_is_flow(so)) {
+                if (!is_end && k + 1 < n_instrs && !reach[k + 1]) {
+                    reach[k + 1] = 1;
+                    bfs_q[qt++] = (u16)(k + 1);
+                }
+                continue;
+            }
+            has_any_flow = 1;
+            const u32 tgt = vp_branch_target(e0, e2, e3);
+            const u32 cond = (e0 >> 10) & 7u;
+            if (so == 0x11u) {
+                const u32 bit = (e3 >> 23) & 31u, want = (e3 >> 28) & 1u;
+                const int take = (((s_vp_branch_bits >> bit) & 1u) != 0) == (want != 0);
+                const u32 nxt = take ? tgt : (u32)(k + 1);
+                if (!is_end && nxt < (u32)n_instrs && !reach[nxt]) {
+                    reach[nxt] = 1;
+                    bfs_q[qt++] = (u16)nxt;
+                }
+            } else if (so == 0x12u) {
+                const u32 bit = (e3 >> 23) & 31u, want = (e3 >> 28) & 1u;
+                const int take = (((s_vp_branch_bits >> bit) & 1u) != 0) == (want != 0);
+                if (!take) {
+                    if (!is_end && k + 1 < n_instrs && !reach[k + 1]) {
+                        reach[k + 1] = 1;
+                        bfs_q[qt++] = (u16)(k + 1);
+                    }
+                } else {
+                    has_dyn_flow = 1;
+                    has_call = 1;
+                    if (!is_end && tgt < (u32)n_instrs && !reach[tgt]) {
+                        reach[tgt] = 1;
+                        bfs_q[qt++] = (u16)tgt;
+                    }
+                    if (!is_end && k + 1 < n_instrs && !reach[k + 1]) {
+                        reach[k + 1] = 1;
+                        bfs_q[qt++] = (u16)(k + 1);
+                    }
+                }
+            } else if (so == 0x08u || so == 0x09u) {
+                if (cond == 0u) {
+                    if (!is_end && k + 1 < n_instrs && !reach[k + 1]) {
+                        reach[k + 1] = 1;
+                        bfs_q[qt++] = (u16)(k + 1);
+                    }
+                } else if (cond == 7u) {
+                    has_dyn_flow = 1;
+                    if (!is_end && tgt < (u32)n_instrs && !reach[tgt]) {
+                        reach[tgt] = 1;
+                        bfs_q[qt++] = (u16)tgt;
+                    }
+                } else {
+                    has_dyn_flow = 1;
+                    if (!is_end && tgt < (u32)n_instrs && !reach[tgt]) {
+                        reach[tgt] = 1;
+                        bfs_q[qt++] = (u16)tgt;
+                    }
+                    if (!is_end && k + 1 < n_instrs && !reach[k + 1]) {
+                        reach[k + 1] = 1;
+                        bfs_q[qt++] = (u16)(k + 1);
+                    }
+                }
+            } else if (so == 0x0Au || so == 0x0Bu) {
+                if (cond == 0u) {
+                    if (!is_end && k + 1 < n_instrs && !reach[k + 1]) {
+                        reach[k + 1] = 1;
+                        bfs_q[qt++] = (u16)(k + 1);
+                    }
+                } else {
+                    has_dyn_flow = 1;
+                    has_call = 1;
+                    if (!is_end && tgt < (u32)n_instrs && !reach[tgt]) {
+                        reach[tgt] = 1;
+                        bfs_q[qt++] = (u16)tgt;
+                    }
+                    if (!is_end && k + 1 < n_instrs && !reach[k + 1]) {
+                        reach[k + 1] = 1;
+                        bfs_q[qt++] = (u16)(k + 1);
+                    }
+                }
+            } else if (so == 0x0Cu) {
+                has_dyn_flow = 1;
+                has_call = 1;
+                if (cond != 7u && !is_end && k + 1 < n_instrs && !reach[k + 1]) {
+                    reach[k + 1] = 1;
+                    bfs_q[qt++] = (u16)(k + 1);
+                }
+            }
+        }
+    }
+
+    int straight_trace = 0, trace_len = 0;
+    int has_flow = has_dyn_flow;
+    if (has_any_flow && !has_dyn_flow && n_instrs > 0) {
+        memset(vis, 0, sizeof vis);
+        int k = 0;
+        int ok_trace = 1;
+        while (k >= 0 && k < n_instrs) {
+            if (vis[k]) { ok_trace = 0; break; }
+            vis[k] = 1;
+            trace[trace_len++] = (u16)k;
+            const u32 offk = (u32)k * 16u;
+            const u32 e0 = rd_le(ucode + offk + 0);
+            const u32 e1 = rd_le(ucode + offk + 4);
+            const u32 e2 = rd_le(ucode + offk + 8);
+            const u32 e3 = rd_le(ucode + offk + 12);
+            if (e3 & 1u) break;
+            const u32 so = (e1 >> 27) & 0x1Fu;
+            if (so == 0x11u) {
+                const u32 tgt = vp_branch_target(e0, e2, e3);
+                const u32 bit = (e3 >> 23) & 31u, want = (e3 >> 28) & 1u;
+                const int take = (((s_vp_branch_bits >> bit) & 1u) != 0) == (want != 0);
+                k = take ? (int)tgt : (k + 1);
+            } else {
+                k = k + 1;
+            }
+        }
+        if (ok_trace) {
+            straight_trace = 1;
+            has_flow = 0;
+        } else {
+            has_flow = 1;
+        }
+    }
+
+    if (has_flow) {
+        leader[0] = 1;
+        for (int k = 0; k < n_instrs; k++) {
+            if (!reach[k]) continue;
+            const u32 offk = (u32)k * 16u;
+            const u32 e0 = rd_le(ucode + offk + 0);
+            const u32 e1 = rd_le(ucode + offk + 4);
+            const u32 e2 = rd_le(ucode + offk + 8);
+            const u32 e3 = rd_le(ucode + offk + 12);
+            const u32 so = (e1 >> 27) & 0x1Fu;
+            if (vp_is_flow(so)) {
+                if (so != 0x0Cu) {
+                    const u32 t = vp_branch_target(e0, e2, e3);
+                    if (t < (u32)n_instrs && reach[t]) leader[t] = 1;
+                }
+                if (k + 1 < n_instrs && reach[k + 1]) leader[k + 1] = 1;
+            }
+        }
+    }
+
+    int block_open = 0;
+    const int loop_count = straight_trace ? trace_len : n_instrs;
+    for (int step = 0; step < loop_count; step++) {
+        const int cur = straight_trace ? (int)trace[step] : step;
+        if (has_flow && !reach[cur]) {
+            if (block_open) {
+                emit(&b, "        _pc = -1;\n    }\n");
+                block_open = 0;
+            }
+            continue;
+        }
+        const u32 off = (u32)cur * 16u;
         u32 d0 = rd_le(ucode+off+0), d1 = rd_le(ucode+off+4);
         u32 d2 = rd_le(ucode+off+8), d3 = rd_le(ucode+off+12);
-        if (has_flow && instrs < RSX_VP_MAX_INSTR && leader[instrs]) {
+        const int is_end = (d3 & 1u) != 0;
+        if (has_flow && cur < RSX_VP_MAX_INSTR && leader[cur]) {
             char line[64];
             if (block_open) {
-                snprintf(line, sizeof line, "        _pc = %d;\n    }\n", instrs);
+                snprintf(line, sizeof line, "        _pc = %d;\n    }\n", cur);
                 emit(&b, line);
             }
-            snprintf(line, sizeof line, "    if (_pc == %d) {\n", instrs);
+            snprintf(line, sizeof line, "    if (_pc == %d) {\n", cur);
             emit(&b, line);
             block_open = 1;
         }
-        off += 16; instrs++;
+        const int next = cur + 1;
 
         u32 vec_op = (d1 >> 22) & 0x1F;
         u32 sca_op = (d1 >> 27) & 0x1F;
@@ -446,13 +612,6 @@ static int rsx_vp_decompile_impl(
         int vmx=(d3>>16)&1, vmy=(d3>>15)&1, vmz=(d3>>14)&1, vmw=(d3>>13)&1;
         int smx=(d3>>20)&1, smy=(d3>>19)&1, smz=(d3>>18)&1, smw=(d3>>17)&1;
 
-        /* Condition codes (D0: CC swizzle [2:9], cond [10:12], test [13],
-         * update-enable [14] and [29], CC register select [25]). They were
-         * not modeled: every predicated write ran unconditionally and every
-         * CC-only write was dropped. Tornado Outbreak's UI shader replaces
-         * the vertex colour with a material constant under a CC test, so its
-         * text took that constant's alpha of 0 and the alpha test discarded
-         * every glyph. */
         CondCtx cc = { cond_test && cond != 7, cond, (d0 >> 25) & 1, {0} };
         cc.swz[0] = SWZ[(d0 >> 8) & 3]; cc.swz[1] = SWZ[(d0 >> 6) & 3];
         cc.swz[2] = SWZ[(d0 >> 4) & 3]; cc.swz[3] = SWZ[(d0 >> 2) & 3];
@@ -534,19 +693,14 @@ static int rsx_vp_decompile_impl(
             }
         }
 
-        /* Flow control has no write mask, so the ALU path below skips it
-         * silently. Mark it, with the decoded target, so a dump shows where a
-         * program branches. */
-        char flow_term[512] = "";
-        if (vp_is_flow(sca_op)) {
+        char flow_term[768] = "";
+        if (has_flow && vp_is_flow(sca_op)) {
             const u32 tgt = vp_branch_target(d0, d2, d3);
             char line[160];
             snprintf(line, sizeof line, "    /* FLOW %s @%d -> %u cond=%u test=%d swz=%c%c%c%c */\n",
-                     rsx_vp_sca_name(sca_op), instrs - 1, tgt, cond, cond_test,
+                     rsx_vp_sca_name(sca_op), cur, tgt, cond, cond_test,
                      SWZ[(d0 >> 8) & 3], SWZ[(d0 >> 6) & 3], SWZ[(d0 >> 4) & 3], SWZ[(d0 >> 2) & 3]);
             emit(&b, line);
-            /* The condition applies whether or not cond_test is set: every
-             * branch in these programs has test=0 with a real cond. */
             static const char* cmp[8] = { 0, "<", "==", "<=", ">", "!=", ">=", 0 };
             char c[192];
             if (cond == 7)      snprintf(c, sizeof c, "true");
@@ -559,31 +713,29 @@ static int rsx_vp_decompile_impl(
             }
             else snprintf(c, sizeof c, "(cc[%u].%c %s 0.0)", (d0 >> 25) & 1,
                           SWZ[(d0 >> 8) & 3], cmp[cond]);
-            const int next = instrs;
-            if (sca_op == 0x09 || sca_op == 0x08)          /* BRI, BRA */
+            if (sca_op == 0x09 || sca_op == 0x08)
                 snprintf(flow_term, sizeof flow_term, "        _pc = %s ? %u : %d;\n", c, tgt, next);
-            else if (sca_op == 0x0A || sca_op == 0x0B)     /* CAL, CLI */
+            else if (sca_op == 0x0A || sca_op == 0x0B)
                 snprintf(flow_term, sizeof flow_term,
-                         "        if (%s) { _cs[_csp] = %d; _csp = min(_csp + 1, 7); _pc = %u; } else _pc = %d;\n",
-                         c, next, tgt, next);
-            else if (sca_op == 0x0C)                       /* RET */
+                         "        if (%s) { if (_csp==0) _cs0=%d; else if (_csp==1) _cs1=%d; else if (_csp==2) _cs2=%d; else if (_csp==3) _cs3=%d; else if (_csp==4) _cs4=%d; else if (_csp==5) _cs5=%d; else if (_csp==6) _cs6=%d; else _cs7=%d; _csp = min(_csp + 1, 7); _pc = %u; } else _pc = %d;\n",
+                         c, next, next, next, next, next, next, next, next, tgt, next);
+            else if (sca_op == 0x0C)
                 snprintf(flow_term, sizeof flow_term,
-                         "        if (%s) { if (_csp > 0) { _csp--; _pc = _cs[_csp]; } else _pc = -1; } else _pc = %d;\n",
+                         "        if (%s) { if (_csp > 0) { _csp--; _pc = (_csp==0)?_cs0:(_csp==1)?_cs1:(_csp==2)?_cs2:(_csp==3)?_cs3:(_csp==4)?_cs4:(_csp==5)?_cs5:(_csp==6)?_cs6:_cs7; } else _pc = -1; } else _pc = %d;\n",
                          c, next);
-            else {                                         /* BRB/CLB: boolean-register branches */
-                /* (Kenzan) RPCS3 GetOptionalBranchCond: taken when bit D3[23:27] of the
-                 * transform branch bits is set (D3[28] = 1) or clear (D3[28] = 0). Run straight
-                 * through, Ryu ga Gotoku Kenzan!'s particle program executed the variants its
-                 * emitter switches off: smoke and the Heat aura drawn huge and in the wrong place. */
+            else {
                 const u32 bit = (d3 >> 23) & 31u, want = (d3 >> 28) & 1u;
                 const int take = (((s_vp_branch_bits >> bit) & 1u) != 0) == (want != 0);
-                if (sca_op == 0x11)                        /* BRB */
+                if (sca_op == 0x11)
                     snprintf(flow_term, sizeof flow_term, "        _pc = %d; /* BRB b%u%s */\n",
                              take ? (int)tgt : next, bit, want ? "" : "'");
-                else                                       /* CLB */
+                else if (take)
                     snprintf(flow_term, sizeof flow_term,
-                             take ? "        _cs[_csp] = %d; _csp = min(_csp + 1, 7); _pc = %u; /* CLB */\n"
-                                  : "        _pc = %d; /* CLB not taken */\n", next, tgt);
+                             "        if (_csp==0) _cs0=%d; else if (_csp==1) _cs1=%d; else if (_csp==2) _cs2=%d; else if (_csp==3) _cs3=%d; else if (_csp==4) _cs4=%d; else if (_csp==5) _cs5=%d; else if (_csp==6) _cs6=%d; else _cs7=%d; _csp = min(_csp + 1, 7); _pc = %u; /* CLB */\n",
+                             next, next, next, next, next, next, next, next, tgt);
+                else
+                    snprintf(flow_term, sizeof flow_term,
+                             "        _pc = %d; /* CLB not taken */\n", next);
             }
         }
         /* ---- scalar ALU (reads SRC2) ---- */
@@ -633,12 +785,16 @@ static int rsx_vp_decompile_impl(
             }
         }
 
-        if (has_flow && flow_term[0]) {
-            emit(&b, flow_term);
-            emit(&b, "    }\n");
-            block_open = 0;
+        if (has_flow) {
+            if (flow_term[0]) {
+                emit(&b, flow_term);
+                emit(&b, "    }\n");
+                block_open = 0;
+            } else if (is_end && block_open) {
+                emit(&b, "        _pc = -1;\n    }\n");
+                block_open = 0;
+            }
         }
-        if (d3 & 1u) break; /* end */
     }
     if (block_open) emit(&b, "        _pc = -1;\n    }\n");
 
@@ -745,9 +901,15 @@ static int rsx_vp_decompile_impl(
         "    int4 a0 = (int4)0; int4 a1 = (int4)0;\n"
         "    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n");
 
-    if (has_flow)
-        emit(&o, "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
-                 "    [loop] for (int _it = 0; _it < 16384 && _pc >= 0; _it++) {\n");
+    if (has_flow) {
+        if (has_call)
+            emit(&o, "    int _pc = 0; int _csp = 0;\n"
+                     "    int _cs0=0,_cs1=0,_cs2=0,_cs3=0,_cs4=0,_cs5=0,_cs6=0,_cs7=0;\n"
+                     "    [loop] for (int _it = 0; _it < 16384 && _pc >= 0; _it++) {\n");
+        else
+            emit(&o, "    int _pc = 0;\n"
+                     "    [loop] for (int _it = 0; _it < 16384 && _pc >= 0; _it++) {\n");
+    }
     emit(&o, body);
     if (has_flow) emit(&o, "    }\n");
 
@@ -774,7 +936,7 @@ static int rsx_vp_decompile_impl(
     (void)n_cond_skipped;
     (void)n_flow_skipped;
     if (o.overflow) return -1;
-    return instrs;
+    return n_instrs;
 }
 
 /* See rsx_vp_decompiler.h. The distances go after the last declared output,

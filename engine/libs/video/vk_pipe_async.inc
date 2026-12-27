@@ -693,9 +693,16 @@ static void vk_pa_run(vk_eng_pipe* P, u32* spv, char* log, u32 log_size, int bg)
             if (!__atomic_load_n(slotp, __ATOMIC_ACQUIRE) && !__atomic_load_n(&P->pa_fail, __ATOMIC_ACQUIRE)) {
                 vk_ev_in in;
                 vk_ev_from(P, t, k, neg, &in);
+#ifdef __ANDROID__
+                s_vk_pipe_tag_vs = (u32)P->key[0].a;
+                s_vk_pipe_tag_fs = (u32)P->key[neg ? 2 : 1].a;
+#endif
                 VkPipeline p = VK_NULL_HANDLE;
                 if (in.vs && in.fs && vk_eng_variant_build(&in, &p, bg) == VK_SUCCESS && p) {
                     __atomic_store_n(slotp, p, __ATOMIC_RELEASE);
+#ifdef __ANDROID__
+                    vk_android_note_pipe_created(P, p);
+#endif
                     vk_pw_note(P, t, k, neg);
                 } else {
                     static int said;
