@@ -33,11 +33,56 @@
 
 #include "rsx_split.h"          /* (rsx-par2) rsx_diag_*: PS3_STALL_MS sees the worker */
 #include "rsx_tc.h"             /* (track C) PS3_RSX_BT */
+#if defined(_WIN32) || defined(__linux__)
 #ifdef _WIN32
 #include <intrin.h>
 #pragma comment(lib, "synchronization.lib")   /* WaitOnAddress / WakeByAddressSingle */
+#define TQ_ALIGN64 __declspec(align(64))
+#define TQ_TLS     __declspec(thread)
+typedef LONG       tq_i32;
+typedef HANDLE     tq_thread_t;
+static inline void tq_pause(void) { tq_pause(); }
+static inline void tq_yield(void) { tq_yield(); }
+static inline void tq_mem_barrier(void) { MemoryBarrier(); }
+static inline tq_i32 tq_xchg32(volatile tq_i32* a, tq_i32 v) { return InterlockedExchange(a, v); }
+static inline tq_i32 tq_inc32(volatile tq_i32* a) { return InterlockedIncrement(a); }
+static inline void tq_wait_bell(volatile tq_i32* a, tq_i32 seen, u32 ms) { WaitOnAddress((volatile VOID*)a, &seen, sizeof seen, ms); }
+static inline void tq_wake_bell(volatile tq_i32* a) { WakeByAddressSingle((PVOID)a); }
+#else
+#include <pthread.h>
+#include <sched.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <unistd.h>
+#include <time.h>
+#define VK_TQ_NO_ASYNC_PRESENT 1
+#define TQ_ALIGN64 __attribute__((aligned(64)))
+#define TQ_TLS     _Thread_local
+typedef int32_t    tq_i32;
+typedef pthread_t  tq_thread_t;
+static inline void tq_pause(void) {
+#if defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+static inline void tq_yield(void) { sched_yield(); }
+static inline void tq_mem_barrier(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static inline tq_i32 tq_xchg32(volatile tq_i32* a, tq_i32 v) { return __atomic_exchange_n(a, v, __ATOMIC_ACQ_REL); }
+static inline tq_i32 tq_inc32(volatile tq_i32* a) { return __atomic_add_fetch(a, 1, __ATOMIC_ACQ_REL); }
+static inline void tq_wait_bell(volatile tq_i32* a, tq_i32 seen, u32 ms) {
+    struct timespec ts = { 0, (long)ms * 1000000L };
+    syscall(SYS_futex, (int32_t*)a, FUTEX_WAIT_PRIVATE, seen, &ts, NULL, 0);
+}
+static inline void tq_wake_bell(volatile tq_i32* a) {
+    syscall(SYS_futex, (int32_t*)a, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+#endif
 
-#define TQ_RING_BYTES (16u << 20)    /* allocated with 4 KB of slack: a wrap filler's header may pass the end */
+#define TQ_RING_BYTES (64u << 20)    /* v18: 64 MB ring to avoid tq_ring_kb FULL stalls in Gion */
 
 enum {
     TQ_WRAP = 0, TQ_BARRIER, TQ_CLEARC, TQ_CLEARDS, TQ_CI2B, TQ_CB2I, TQ_BEGINRP, TQ_ENDRP,
@@ -53,29 +98,31 @@ static struct {
     int running;            /* worker thread alive */
     int direct;             /* the producer records itself (after a drain) */
     u8* ring;
-    HANDLE thread;
+    tq_thread_t thread;
     u64 wlocal;             /* producer: next write position (published or not) */
     VkResult err; u32 err_op;   /* the worker's first failed Begin/End/Reset */
     u64 n_cmds, n_syncs, n_wakes, n_full;
 } s_tq;
-static __declspec(align(64)) volatile u64  s_tq_w;     /* published write position */
-static __declspec(align(64)) volatile u64  s_tq_r;     /* consumed position (worker) */
-static __declspec(align(64)) volatile LONG s_tq_sleep; /* worker is (about to be) asleep */
-static __declspec(align(64)) volatile LONG s_tq_bell;  /* rsx3: rung (incremented) to wake the worker in WAKE_KB mode */
-static volatile LONG s_tq_quit;
+static TQ_ALIGN64 volatile u64    s_tq_w;     /* published write position */
+static TQ_ALIGN64 volatile u64    s_tq_r;     /* consumed position (worker) */
+static TQ_ALIGN64 volatile tq_i32 s_tq_sleep; /* worker is (about to be) asleep */
+static TQ_ALIGN64 volatile tq_i32 s_tq_bell;  /* rsx3: rung (incremented) to wake the worker */
+static volatile tq_i32 s_tq_quit;
 static u64 s_tq_spin_ticks = 500000ull;   /* PS3RECOMP_VK_TQ_SPIN_US (vk_tq_install) */
 static u64 s_tq_wake_bytes;               /* PS3RECOMP_VK_TQ_WAKE_KB (vk_tq_install) */
 /* PS3RECOMP_VK_PRESENT_ASYNC (rsx3): the frame's present -- postfx, the overlay,
  * the submit and vkQueuePresentKHR -- is one more record in the ring, run by the
  * worker. The worker's own calls through the thunks go straight to the driver
  * (t_tq_worker), and a drain asked for on the worker is a no-op. */
-static __declspec(thread) int t_tq_worker;
+static TQ_TLS int t_tq_worker;
 static int s_tq_nodrain;                                  /* producer: the next drains are not needed */
 static u64 s_tq_pres_sent;                                /* producer: presents queued */
-static __declspec(align(64)) volatile u64 s_tq_pres_done; /* worker: presents submitted */
+static TQ_ALIGN64 volatile u64 s_tq_pres_done; /* worker: presents submitted */
 typedef struct { tq_hdr h; VkFence fence; VkSemaphore acq;
                  VkImage img; VkImageView view; u32 w, ht; u64 seq; u32 hold; } tq_present_rec;
+#ifndef VK_TQ_NO_ASYNC_PRESENT
 static void vk_present_exec(const tq_present_rec* r);    /* rsx_vulkan_backend.c */
+#endif
 
 /* The real entry points (the worker's). */
 #define TQ_FNS(X) \
@@ -91,24 +138,35 @@ static void vk_present_exec(const tq_present_rec* r);    /* rsx_vulkan_backend.c
 TQ_FNS(TQ_DECLARE)
 #undef TQ_DECLARE
 
+static unsigned long long s_tqb_ns;
 static void tq_exec(const u8* p);
 
+#ifdef _WIN32
 static DWORD WINAPI tq_worker(LPVOID arg)
+#else
+static void* tq_worker(void* arg)
+#endif
 {
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "vk_tq");
+    { extern void kz_perf_pin_render_core(const char*); kz_perf_pin_render_core("vk_tq"); }
+#endif
     (void)arg;
     t_tq_worker = 1;
     rsx_diag_thread_here(RSX_DIAG_WORKER);   /* (rsx-par2) PS3_STALL_MS sees this thread */
     u64 r = s_tq_r;
     for (;;) {
-        const LONG bell = __atomic_load_n(&s_tq_bell, __ATOMIC_ACQUIRE);   /* before w: a ring after this is seen */
+        const tq_i32 bell = __atomic_load_n(&s_tq_bell, __ATOMIC_ACQUIRE);   /* before w: a ring after this is seen */
         u64 w = __atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE);
         if (r != w) {
+            const u64 b0 = ps3_ft_now();
             do {
                 const u8* p = s_tq.ring + (r & (TQ_RING_BYTES - 1u));
                 const u32 size = ((const tq_hdr*)p)->size;
                 tq_exec(p);
                 r += size;
             } while (r != w);
+            __atomic_add_fetch(&s_tqb_ns, ps3_ft_now() - b0, __ATOMIC_RELAXED);
             __atomic_store_n(&s_tq_r, r, __ATOMIC_RELEASE);
             if (!s_tq_wake_bytes) continue;               /* the old way: chase the producer */
             /* rsx3: no chasing -- go on only for a full burst or a ring that came meanwhile */
@@ -117,60 +175,61 @@ static DWORD WINAPI tq_worker(LPVOID arg)
         }
         if (s_tq_quit) break;
         if (s_tq_wake_bytes) {                            /* sleep on the bell (or 2 ms) */
-            InterlockedExchange(&s_tq_sleep, 1);
-            LONG seen = bell;
+            tq_xchg32(&s_tq_sleep, 1);
             if (__atomic_load_n(&s_tq_bell, __ATOMIC_ACQUIRE) == bell && !s_tq_quit &&
                 __atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE) - r < s_tq_wake_bytes)
-                WaitOnAddress((volatile VOID*)&s_tq_bell, &seen, sizeof seen, 2);
-            InterlockedExchange(&s_tq_sleep, 0);
+                tq_wait_bell(&s_tq_bell, bell, 2);
+            tq_xchg32(&s_tq_sleep, 0);
             continue;
         }
-        /* idle: spin a little (PS3RECOMP_VK_TQ_SPIN_US), then sleep until the
-         * producer wakes it -- which it does only once PS3RECOMP_VK_TQ_WAKE_KB of
-         * records are waiting, at a present, a drain or a full ring (tq_wake). */
+        /* idle: spin a little (PS3RECOMP_VK_TQ_SPIN_US), then sleep on bell */
+#ifdef _WIN32
         const u64 t0 = __rdtsc();
         int got = 0;
         while (__rdtsc() - t0 < s_tq_spin_ticks) {
-            for (int k = 0; k < 16; k++) _mm_pause();
+            for (int k = 0; k < 16; k++) tq_pause();
             if (__atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE) != r || s_tq_quit) { got = 1; break; }
         }
+#else
+        const u64 t0 = ps3_ft_now();
+        int got = 0;
+        while (ps3_ft_now() - t0 < s_tq_spin_ticks) {
+            for (int k = 0; k < 16; k++) tq_pause();
+            if (__atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE) != r || s_tq_quit) { got = 1; break; }
+        }
+#endif
         if (got) continue;
-        InterlockedExchange(&s_tq_sleep, 1);
-        u64 seen = r;
-        if (__atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE) == r && !s_tq_quit)
-            WaitOnAddress((volatile VOID*)&s_tq_w, &seen, sizeof seen, 2);
-        InterlockedExchange(&s_tq_sleep, 0);
+        tq_xchg32(&s_tq_sleep, 1);
+        if (__atomic_load_n(&s_tq_w, __ATOMIC_ACQUIRE) == r &&
+            __atomic_load_n(&s_tq_bell, __ATOMIC_ACQUIRE) == bell && !s_tq_quit)
+            tq_wait_bell(&s_tq_bell, bell, 2);
+        tq_xchg32(&s_tq_sleep, 0);
     }
+#ifdef _WIN32
     return 0;
+#else
+    return NULL;
+#endif
 }
 
-/* The producer's wake (rsx3, lead + spu3: the worker's ~150 us idle spin after
- * every burst kept it spinning the whole frame -- ~0.9 of a core taken from the
- * SPU workers and the main thread). A sleeping worker is woken only once
- * s_tq_wake_bytes of records wait (it then runs them as one burst), at a present
- * (tq_wake_force), a drain (vk_tq_sync) or a full ring; anything below the
- * threshold is picked up by its 2 ms wait timeout at the latest -- nothing waits
- * on it until the next submit, and a submit drains. PS3RECOMP_VK_TQ_WAKE_KB=0 and
- * PS3RECOMP_VK_TQ_SPIN_US=143 = the old behaviour (wake on every record). */
 /* Wake the worker now, whichever way it sleeps (the bell is a full barrier). */
 static void tq_ring(void)
 {
-    InterlockedIncrement(&s_tq_bell);
+    tq_inc32(&s_tq_bell);
     s_tq.n_wakes++;
-    WakeByAddressSingle((PVOID)&s_tq_bell);
-    WakeByAddressSingle((PVOID)&s_tq_w);
+    tq_wake_bell(&s_tq_bell);
 }
 static void tq_wake(void)
 {
-    if (!s_tq_sleep) return;
-    if (!s_tq_wake_bytes) { s_tq.n_wakes++; WakeByAddressSingle((PVOID)&s_tq_w); return; }
+    if (!__atomic_load_n(&s_tq_sleep, __ATOMIC_RELAXED)) return;
+    if (!s_tq_wake_bytes) { tq_ring(); return; }
     if (s_tq.wlocal - __atomic_load_n(&s_tq_r, __ATOMIC_ACQUIRE) >= s_tq_wake_bytes) tq_ring();
 }
 static void tq_wake_force(void)
 {
     if (s_tq_wake_bytes) { tq_ring(); return; }
-    MemoryBarrier();                   /* the published position before the sleep flag is read */
-    if (s_tq_sleep) { s_tq.n_wakes++; WakeByAddressSingle((PVOID)&s_tq_w); }
+    tq_mem_barrier();
+    if (__atomic_load_n(&s_tq_sleep, __ATOMIC_RELAXED)) tq_ring();
 }
 
 /* (rsx5, round 3) The producer's time waiting for the worker since the last
@@ -197,8 +256,8 @@ static void vk_tq_sync(void)
     tq_ring();
     u32 spins = 0;
     while (__atomic_load_n(&s_tq_r, __ATOMIC_ACQUIRE) < w) {
-        _mm_pause();
-        if (++spins > 20000u) { SwitchToThread(); spins = 0; tq_ring(); }
+        tq_pause();
+        if (++spins > 20000u) { tq_yield(); spins = 0; tq_ring(); }
     }
     rsx_diag_wait(NULL);
     s_tqw_ns += ps3_ft_now() - tw0;
@@ -219,8 +278,8 @@ static void vk_tq_present_wait(u64 seq)
     tq_ring();
     u32 spins = 0;
     while (__atomic_load_n(&s_tq_pres_done, __ATOMIC_ACQUIRE) < seq) {
-        _mm_pause();
-        if (++spins > 20000u) { SwitchToThread(); spins = 0; tq_ring(); }
+        tq_pause();
+        if (++spins > 20000u) { tq_yield(); spins = 0; tq_ring(); }
     }
     rsx_diag_wait(NULL);
     s_tqw_ns += ps3_ft_now() - tw0;
@@ -241,7 +300,7 @@ static u8* tq_alloc(u32 op, u32 bytes, VkCommandBuffer cb)
         const u64 tw0 = ps3_ft_now();
         rsx_diag_wait("tq_alloc: recording ring full");
         tq_ring();
-        while (pos + fill + bytes - __atomic_load_n(&s_tq_r, __ATOMIC_ACQUIRE) > TQ_RING_BYTES) _mm_pause();
+        while (pos + fill + bytes - __atomic_load_n(&s_tq_r, __ATOMIC_ACQUIRE) > TQ_RING_BYTES) tq_pause();
         rsx_diag_wait(NULL);
         s_tqw_ns += ps3_ft_now() - tw0;
     }
@@ -375,11 +434,13 @@ static void tq_exec(const u8* p)
         const tq_bcall* r = (const tq_bcall*)p;
         r->run((const u8*)(r + 1));
         break; }
+#ifndef VK_TQ_NO_ASYNC_PRESENT
     case TQ_PRESENT: {
         const tq_present_rec* r = (const tq_present_rec*)p;
         vk_present_exec(r);
         __atomic_store_n(&s_tq_pres_done, r->seq, __ATOMIC_RELEASE);
         break; }
+#endif
     default: break;
     }
 }
@@ -678,12 +739,20 @@ static void vk_tq_install(void)
      * is Windows-only and was tuned for inFAMOUS 2; every Kenzan fix was made and checked on the
      * direct path the Linux build always takes. Suspected of the Windows-only black blinking at
      * start. PS3RECOMP_VK_THREADED=1 (or 2) turns it on. */
+#ifndef __ANDROID__
     if (!(e && e[0])) {
         fprintf(stderr, "[RSX vulkan] threaded command recording off (Kenzan default; PS3RECOMP_VK_THREADED=1 = on)\n");
         return;
     }
+#endif
+#ifdef _WIN32
     s_tq.ring = (u8*)VirtualAlloc(NULL, TQ_RING_BYTES + 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!s_tq.ring) return;
+#else
+    void* mr = mmap(NULL, TQ_RING_BYTES + 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mr == MAP_FAILED) return;
+    s_tq.ring = (u8*)mr;
+#endif
 #define TQ_SAVE(name) r##name = p##name;
     TQ_FNS(TQ_SAVE)
 #undef TQ_SAVE
@@ -692,19 +761,22 @@ static void vk_tq_install(void)
       const char* sp = getenv("PS3RECOMP_VK_TQ_SPIN_US"); const char* wk = getenv("PS3RECOMP_VK_TQ_WAKE_KB");
       const double spin_us = sp ? atof(sp) : 20.0;
       const long wake_kb = wk ? atol(wk) : (vk_bt_env() ? 0L : 64L);
+#ifdef _WIN32
       LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
       const u64 c0 = __rdtsc();
       do { QueryPerformanceCounter(&b); } while ((b.QuadPart - a.QuadPart) * 1000000 < f.QuadPart * 2000);   /* 2 ms */
       const double ticks_per_us = (double)(__rdtsc() - c0) * (double)f.QuadPart / ((double)(b.QuadPart - a.QuadPart) * 1e6);
       s_tq_spin_ticks = (u64)(spin_us * ticks_per_us);
+#else
+      s_tq_spin_ticks = (u64)(spin_us * 1000.0); /* nanoseconds via ps3_ft_now() */
+#endif
       s_tq_wake_bytes = wake_kb > 0 ? (u64)wake_kb << 10 : 0;
       fprintf(stderr, "[RSX vulkan] recording worker: idle spin %.0f us, wake at %ld KB (PS3RECOMP_VK_TQ_SPIN_US / _WAKE_KB)\n",
               spin_us, wake_kb > 0 ? wake_kb : 0L); }
+#ifdef _WIN32
     s_tq.thread = CreateThread(NULL, 0, tq_worker, NULL, 0, NULL);
     if (!s_tq.thread) { VirtualFree(s_tq.ring, 0, MEM_RELEASE); s_tq.ring = NULL; return; }
     SetThreadPriority(s_tq.thread, GetThreadPriority(GetCurrentThread()));
-    /* =2 (rsx3: the default; =1 = on, unpinned): the worker on the E-cores (hybrid CPUs). Its real
-     * driver work is ~1-2 ms a frame; on a P-core its idle spin shared a core with the hot threads. */
     if ((!e && !vk_bt_env()) || (e && atoi(e) == 2)) {
         ULONG len = 0;
         GetSystemCpuSetInformation(NULL, 0, &len, GetCurrentProcess(), 0);
@@ -729,14 +801,26 @@ static void vk_tq_install(void)
     { typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
       set_desc_fn sd = (set_desc_fn)(void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetThreadDescription");
       if (sd) sd(s_tq.thread, L"rsx_vk_record"); }
+#else
+    if (pthread_create(&s_tq.thread, NULL, tq_worker, NULL) != 0) {
+        munmap(s_tq.ring, TQ_RING_BYTES + 4096u);
+        s_tq.ring = NULL;
+        return;
+    }
+#endif
 #define TQ_SWAP(name) p##name = tq_##name;
     TQ_FNS(TQ_SWAP)
 #undef TQ_SWAP
     s_tq.running = 1;
     g_rsx_diag_backend = vk_tq_diag;          /* (rsx-par2) */
     s_tq.on = 1;
+#ifdef _WIN32
     fprintf(stderr, "[RSX vulkan] threaded command recording on (PS3RECOMP_VK_THREADED=0 = off, %u MB ring; worker hosttid=%lu, producer hosttid=%lu)\n",
             TQ_RING_BYTES >> 20, (unsigned long)GetThreadId(s_tq.thread), (unsigned long)GetCurrentThreadId());
+#else
+    fprintf(stderr, "[RSX vulkan] threaded command recording on (PS3RECOMP_VK_THREADED=0 = off, %u MB ring; POSIX futex worker)\n",
+            TQ_RING_BYTES >> 20);
+#endif
 }
 
 /* Drain, stop the worker and put the real entry points back. */
@@ -744,10 +828,15 @@ static void vk_tq_stop(void)
 {
     if (!s_tq.running) return;
     vk_tq_sync();
-    InterlockedExchange(&s_tq_quit, 1);
+    tq_xchg32(&s_tq_quit, 1);
     tq_ring();
+#ifdef _WIN32
     WaitForSingleObject(s_tq.thread, 5000);
     CloseHandle(s_tq.thread);
+#else
+    pthread_join(s_tq.thread, NULL);
+    if (s_tq.ring) { munmap(s_tq.ring, TQ_RING_BYTES + 4096u); s_tq.ring = NULL; }
+#endif
     s_tq.running = 0;
 #define TQ_BACK(name) p##name = r##name;
     TQ_FNS(TQ_BACK)
@@ -763,6 +852,7 @@ static void vk_tq_stop(void) {}
 static void vk_tq_sync(void) {}
 static struct { int on, running, direct; } s_tq;
 static unsigned long long s_tqw_ns;
+static unsigned long long s_tqb_ns;
 #define VK_TQ_NO_ASYNC_PRESENT 1
 #endif
 

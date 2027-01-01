@@ -1141,6 +1141,14 @@ Java_com_kenzanrecomp_android_KenzanActivity_nativeToggleOverlayMenu(JNIEnv* env
 
 extern void rsx_vulkan_request_trim_memory(int level) __attribute__((weak));
 
+extern volatile int g_pad_overlay_open;
+JNIEXPORT jboolean JNICALL
+Java_com_kenzanrecomp_android_KenzanActivity_nativeIsOverlayMenuOpen(JNIEnv* env, jclass clazz)
+{
+    (void)env; (void)clazz;
+    return (__atomic_load_n(&g_pad_overlay_open, __ATOMIC_ACQUIRE) == 1) ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_com_kenzanrecomp_android_KenzanActivity_nativeOnTrimMemory(JNIEnv* env, jclass clazz, jint level)
 {

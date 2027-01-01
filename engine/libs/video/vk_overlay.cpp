@@ -556,6 +556,7 @@ static int settings_save(void)
     ok = ok && rename(tmp, s_ini_path) == 0;
     if (!ok) remove(tmp);
 #endif
+    fprintf(stderr, "[overlay] save %s -> %s\n", s_ini_path, ok ? "ok" : "FAILED");
     return ok ? 1 : 0;
 }
 
@@ -1180,7 +1181,10 @@ static bool imgui_setup(void)
           if (file_exists(p) && (font = io.Fonts->AddFontFromFileTTF(p, 17.0f)) != NULL) break;
       } }
 #else
-    { static const char* const fonts[] = { "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    { static const char* const fonts[] = { "/system/fonts/Roboto-Regular.ttf",
+                                           "/system/fonts/NotoSans-Regular.ttf",
+                                           "/system/fonts/DroidSans.ttf",
+                                           "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                                            "/usr/share/fonts/TTF/DejaVuSans.ttf" };
       for (const char* f : fonts) if (file_exists(f) && (font = io.Fonts->AddFontFromFileTTF(f, 17.0f)) != NULL) break; }
 #endif
@@ -1197,7 +1201,10 @@ static bool imgui_setup(void)
           if (file_exists(p) && (bold = io.Fonts->AddFontFromFileTTF(p, 17.0f)) != NULL) break;
       }
 #else
-      static const char* const bolds[] = { "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+      static const char* const bolds[] = { "/system/fonts/Roboto-Bold.ttf",
+                                           "/system/fonts/NotoSans-Bold.ttf",
+                                           "/system/fonts/DroidSans-Bold.ttf",
+                                           "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                                            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf" };
       for (const char* f : bolds) if (file_exists(f) && (bold = io.Fonts->AddFontFromFileTTF(f, 17.0f)) != NULL) break;
 #endif
@@ -1210,6 +1217,11 @@ static bool imgui_setup(void)
       char p[MAX_PATH + 32];
       snprintf(p, sizeof p, "%s\\Fonts\\seguisb.ttf", win);
       if (file_exists(p)) semi = io.Fonts->AddFontFromFileTTF(p, 17.0f);
+#else
+      static const char* const semis[] = { "/system/fonts/Roboto-Medium.ttf",
+                                           "/system/fonts/Roboto-Bold.ttf",
+                                           "/system/fonts/NotoSans-Medium.ttf" };
+      for (const char* f : semis) if (file_exists(f) && (semi = io.Fonts->AddFontFromFileTTF(f, 17.0f)) != NULL) break;
 #endif
       s_font_semi_load = semi; }
 
@@ -1968,6 +1980,59 @@ extern "C" void vk_overlay_attach(const vk_overlay_attach_info* info)
     if (!load_own_vk()) { fprintf(stderr, "[overlay] Vulkan entry points missing: overlay off\n"); return; }
     s_attached = true;
     s_t_attach = now_s();
+    { const char* p = getenv("PS3_OVERLAY_INI");
+      if (p && p[0] && strcmp(s_ini_path, p) != 0) {
+          snprintf(s_ini_path, sizeof s_ini_path, "%s", p);
+          FILE* f = fopen(s_ini_path, "r");
+          if (f) {
+              std::lock_guard<std::mutex> g(s_set_lock);
+              char line[512];
+              while (fgets(line, sizeof line, f)) {
+                  char* s = line;
+                  while (*s == ' ' || *s == '\t') s++;
+                  if (*s == '#' || *s == ';' || *s == '[' || !*s || *s == '\n' || *s == '\r') continue;
+                  char* eq = strchr(s, '=');
+                  if (!eq) continue;
+                  *eq = 0;
+                  char* k = s; char* v = eq + 1;
+                  for (char* e = eq - 1; e >= k && (*e == ' ' || *e == '\t'); e--) *e = 0;
+                  trim(v);
+                  if (!*k) continue;
+                  const int i = var_index(k);
+                  if (i >= 0) {
+                      if (!s_saved[i][0]) snprintf(s_saved[i], sizeof s_saved[i], "%s", v);
+                      if (!getenv(k)) ps3_setting_setenv(k, v);
+                  } else if (!vk_overlay_cheats_owns_key(k)) {
+                      int found = 0;
+                      for (int j = 0; j < s_n_extra; j++) if (!strcmp(s_extra[j][0], k)) { found = 1; break; }
+                      if (!found && s_n_extra < EXTRA_N) {
+                          snprintf(s_extra[s_n_extra][0], sizeof s_extra[0][0], "%s", k);
+                          snprintf(s_extra[s_n_extra][1], sizeof s_extra[0][1], "%s", v);
+                          s_n_extra++;
+                      }
+                      if (!getenv(k)) ps3_setting_setenv(k, v);
+                  }
+              }
+              fclose(f);
+              fprintf(stderr, "[overlay] reloaded %s at attach\n", s_ini_path);
+          }
+      }
+    }
+    /* (Kenzan v39) Seed s_extra with persisted KZ_* env vars loaded on Android so saving one doesn't drop the other. */
+    { static const char* const kKzKeep[] = { "KZ_CROWD_CAP", "KZ_SHADOW_RANGE", "KZ_WANDERER_RADIUS", "KZ_AUDIO_LITTLE", "KZ_PROP_DIST", "KZ_SIZE_CULL", "KZ_TURNIP" };
+      std::lock_guard<std::mutex> g(s_set_lock);
+      for (const char* k : kKzKeep) {
+          const char* v = getenv(k);
+          if (!v || !v[0]) continue;
+          int found = 0;
+          for (int i = 0; i < s_n_extra; i++) if (!strcmp(s_extra[i][0], k)) { found = 1; break; }
+          if (!found && s_n_extra < EXTRA_N) {
+              snprintf(s_extra[s_n_extra][0], sizeof s_extra[0][0], "%s", k);
+              snprintf(s_extra[s_n_extra][1], sizeof s_extra[0][1], "%s", v);
+              s_n_extra++;
+          }
+      }
+    }
     { const char* e = getenv("PS3_OVERLAY_HUD"); s_hud = (e && *e) ? (strcmp(e, "0") != 0) : 0; }
     { const char* e = getenv("PS3_OVERLAY_HUD_CORNER"); if (e && *e) s_hud_corner = atoi(e) & 3; }
     { const char* e = getenv("PS3_OVERLAY_HUD_OPACITY");
@@ -2122,7 +2187,7 @@ extern "C" int vk_overlay_draw(VkCommandBuffer cmd, uint32_t index, VkImage imag
     ImGui::Render();
 
     /* Save a change made in the menu soon after it, not only when it closes. */
-    if (s_dirty && now - s_dirty_t > 1.0) settings_save();
+    if (s_dirty && now - s_dirty_t > 0.15) settings_save();
 
     VkImageMemoryBarrier b = {};
     b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;

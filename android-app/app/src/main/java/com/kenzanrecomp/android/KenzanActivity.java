@@ -19,11 +19,14 @@ import java.io.InputStream;
 public class KenzanActivity extends SDLActivity {
     private static final String TAG = "KenzanRecomp";
     private volatile boolean logSyncRunning = false;
+    private TouchOverlayView touchOverlay;
 
     public static native void nativeSetTouchPadState(
             int buttons, int lx, int ly, int rx, int ry, int l2, int r2);
 
     public static native void nativeToggleOverlayMenu();
+
+    public static native boolean nativeIsOverlayMenuOpen();
 
     public static native void nativeOnTrimMemory(int level);
 
@@ -58,11 +61,11 @@ public class KenzanActivity extends SDLActivity {
         hideSystemUi();
 
         if (mLayout != null) {
-            TouchOverlayView overlay = new TouchOverlayView(this);
+            touchOverlay = new TouchOverlayView(this);
             RelativeLayout.LayoutParams params = new RelativeLayout.LayoutParams(
                     RelativeLayout.LayoutParams.MATCH_PARENT,
                     RelativeLayout.LayoutParams.MATCH_PARENT);
-            mLayout.addView(overlay, params);
+            mLayout.addView(touchOverlay, params);
         }
 
         startPeriodicDriveLogSync();
@@ -90,6 +93,9 @@ public class KenzanActivity extends SDLActivity {
         super.onResume();
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         hideSystemUi();
+        if (touchOverlay != null) {
+            touchOverlay.reloadPreferences();
+        }
     }
 
     @Override
@@ -158,19 +164,23 @@ public class KenzanActivity extends SDLActivity {
         File baseExt = getExternalFilesDir(null);
         if (baseExt == null) baseExt = getFilesDir();
 
-        File gamedata = new File(baseExt, "gamedata");
+        File activeRoot = OverlayConfig.getActiveStorageRoot(this);
+        File gamedata = new File(activeRoot, "gamedata");
         File hdd0 = new File(gamedata, "dev_hdd0");
         File savedata = new File(hdd0, "home/00000001/savedata");
         File hdd0Game = new File(hdd0, "game");
         File trophies = new File(gamedata, "trophies");
-        File mods = new File(baseExt, "mods");
+        File mods = new File(activeRoot, "mods");
         File hdd1 = new File(baseExt, "hdd1");
         File flash = new File(baseExt, "dev_flash");
-        File cache = new File(baseExt, "shader_cache");
+        File cache = new File(activeRoot, "shader_cache");
         File logs = new File(baseExt, "logs");
         File gameDefault = new File(baseExt, "game");
         for (File d : new File[]{gamedata, hdd0, savedata, hdd0Game, trophies, mods, hdd1, flash, cache, logs, gameDefault}) {
-            if (!d.exists()) d.mkdirs();
+            if (!d.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                d.mkdirs();
+            }
         }
         deleteRecursive(new File(hdd1, "cache"));
 
@@ -189,11 +199,15 @@ public class KenzanActivity extends SDLActivity {
         File ebootOut = new File(getFilesDir(), "EBOOT.elf");
         extractAssetIfNeeded("EBOOT.elf", ebootOut);
 
+        // Point PS3_OVERLAY_INI directly to the persistent overlay.ini BEFORE libmain.so loads,
+        // so vk_overlay's static preload() reads the user's saved settings immediately.
+        File overlayIni = OverlayConfig.getOverlayIniFile(this);
+
         String modPath = getApplicationInfo().nativeLibraryDir + "/libInfamous2Game.so";
         setEnv("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight");
         setEnv("PS3_VERBOSE", "0");
         setEnv("KZ_FLIPMARK", "1");
-        setEnv("KZ_ANDROID_WORK_DIR", baseExt.getAbsolutePath());
+        setEnv("KZ_ANDROID_WORK_DIR", activeRoot.getAbsolutePath());
         setEnv("PS3_GAMEDATA_ROOT", gamedata.getAbsolutePath());
         setEnv("PS3_VFS_ROOT", vfsRoot);
         setEnv("PS3_HDD0_ROOT", hdd0.getAbsolutePath());
@@ -202,11 +216,13 @@ public class KenzanActivity extends SDLActivity {
         setEnv("PS3RECOMP_SPIRV_CACHE", cache.getAbsolutePath());
         setEnv("PS3RECOMP_VK_WINDOW", "1");
         setEnv("PS3RECOMP_VK_SHADER_CACHE", cache.getAbsolutePath());
-        setEnv("PS3_OVERLAY_INI", new File(baseExt, "overlay.ini").getAbsolutePath());
-        setEnv("PS3RECOMP_VK_PRESENT", "fifo");
-        setEnv("PS3RECOMP_AA", "off");
-        setEnv("PS3RECOMP_UPSCALE", "bilinear");
-        setEnv("PS3RECOMP_SHARPEN", "0");
+        setEnv("PS3_OVERLAY_INI", overlayIni.getAbsolutePath());
+        // Pass user-configurable defaults via PS3_OVERLAY_DEFAULTS (never hardcoded setEnv),
+        // so any setting saved in overlay.ini always takes precedence across restarts!
+        setEnv("PS3_OVERLAY_DEFAULTS",
+                "KZ_FPS=30;PS3RECOMP_VK_PRESENT=fifo;PS3RECOMP_AA=off;" +
+                "PS3RECOMP_UPSCALE=bilinear;PS3RECOMP_SHARPEN=0;PS3RECOMP_ANISO=4;" +
+                "PS3RECOMP_RENDER_SCALE=1");
         setEnv("PS3RECOMP_WTRACK", "1");
         setEnv("PS3RECOMP_VK_FIF", "2");
         setEnv("PS3RECOMP_VK_STAGE_MB", "16");
@@ -224,16 +240,16 @@ public class KenzanActivity extends SDLActivity {
         setEnv("PS3RECOMP_VP_PRECISE", "0");
         setEnv("PS3RECOMP_VK_PIPE_PREWARM", "0");
         setEnv("PS3RECOMP_VK_PIPE_RECIPES", "0");
-        setEnv("KZ_INI", new File(baseExt, "kenzan.ini").getAbsolutePath());
-        setEnv("PS3_INPUT_MAP", new File(baseExt, "input.toml").getAbsolutePath());
+        setEnv("KZ_INI", new File(activeRoot, "kenzan.ini").getAbsolutePath());
+        setEnv("PS3_INPUT_MAP", new File(activeRoot, "input.toml").getAbsolutePath());
         setEnv("PS3_LOOSE_MODS_DIR", mods.getAbsolutePath());
         setEnv("PS3_GAME_MODULE", modPath);
         setEnv("KZ_ANDROID_EBOOT", ebootOut.getAbsolutePath());
         setEnv("KZ_ANDROID_LOG_DIR", logs.getAbsolutePath());
-        setEnv("KZ_FPS", "30");
-        setEnv("PS3_TITLE", "Ryu ga Gotoku Kenzan! (Android 30fps)");
+        setEnv("PS3_TITLE", "Ryu ga Gotoku Kenzan! (Android)");
 
         Log.i(TAG, "Env configured: vfs=" + vfsRoot + " gamedata=" + gamedata.getAbsolutePath()
+                + " overlay_ini=" + overlayIni.getAbsolutePath()
                 + " mod=" + modPath + " eboot=" + ebootOut.getAbsolutePath());
     }
 

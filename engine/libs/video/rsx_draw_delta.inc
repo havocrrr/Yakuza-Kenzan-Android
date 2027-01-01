@@ -65,7 +65,7 @@ static u8  s_dl_out[DL_NREG];           /* 1: outside every group on purpose (ve
 static u32 s_dl_snap[DL_NREG];           /* the registers as the previous draw saw them */
 static u64 s_dl_dirty[RSX_DSP_DIRTY_WORDS + 1];   /* g.rsx.dirty */
 
-#define DL_KNOBS 20
+#define DL_KNOBS 21
 typedef struct {                          /* a cached draw's vertex / index work (pair-memo hit) */
     int ok;
     u32 prim, n_idx, esz;
@@ -338,6 +338,7 @@ static void dl_knobs(int* k)
     k[13] = DL_LD(s_vc_want);         k[14] = DL_LD(s_ic_want);    k[15] = DL_LD(s_bmerge_on);
     k[16] = (int)__atomic_load_n(&g_gcm_xlate_gen, __ATOMIC_ACQUIRE);
     k[17] = s_guest_reader != NULL;   k[18] = rsx_wt_mode();       k[19] = DL_LD(s_tmemo_on);
+    k[20] = DL_LD(s_ztex_crop);
 #undef DL_LD
 }
 

@@ -591,9 +591,15 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
 static inline __m128i spu_ls_bswap_words(__m128i x) {
     return _mm_shuffle_epi8(x, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
 }
+#define SPU_LS_VEC_NEON 0
+#elif !defined(SPU_LS_VEC) && (defined(__ARM_NEON) || defined(__aarch64__))
+#include <arm_neon.h>
+#define SPU_LS_VEC 0
+#define SPU_LS_VEC_NEON 1
 #else
 #undef SPU_LS_VEC
 #define SPU_LS_VEC 0
+#define SPU_LS_VEC_NEON 0
 #endif
 
 /* Debug probes of spu_ls_read128, out of line: inlined they kept every LS
@@ -694,6 +700,8 @@ static inline __attribute__((always_inline)) u128 spu_ls_read128(const spu_conte
     const uint8_t* p = &SPU_LS_BASE(ctx)[lsa];
 #if SPU_LS_VEC
     _mm_storeu_si128((__m128i*)v._u8, spu_ls_bswap_words(_mm_loadu_si128((const __m128i*)p)));
+#elif SPU_LS_VEC_NEON
+    vst1q_u8(v._u8, vrev32q_u8(vld1q_u8(p)));
 #elif SPU_LS_FAST
     uint32_t w0, w1, w2, w3;
     memcpy(&w0, p,      4); memcpy(&w1, p + 4,  4);
@@ -778,6 +786,8 @@ static inline __attribute__((always_inline)) void spu_ls_write128(spu_context* c
         spu_ls_write_probe_pre(ctx, lsa, val);
 #if SPU_LS_VEC
     _mm_storeu_si128((__m128i*)p, spu_ls_bswap_words(_mm_loadu_si128((const __m128i*)val._u8)));
+#elif SPU_LS_VEC_NEON
+    vst1q_u8(p, vrev32q_u8(vld1q_u8(val._u8)));
 #elif SPU_LS_FAST
     uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
     uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);

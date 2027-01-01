@@ -845,6 +845,7 @@ void cellGcmTickFlip(void)
     const int waiting = s_flip_status == CELL_GCM_FLIP_STATUS_WAITING;
     if (waiting) s_flip_tick_seq = s_flip_req_seq;
     FLIP_UNLOCK();
+    kz_vsync_vblank();
     if (waiting) GCM_PENDING_SET(2);
 }
 

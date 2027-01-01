@@ -113,6 +113,11 @@ if(ANDROID)
         main.cpp
         stubs.cpp
         kenzan_game.cpp
+        spu_jobs/kz_job_1018B400.c
+        spu_jobs/kz_job_1018EB80.c
+        spu_jobs/kz_job_1018F480.c
+        spu_jobs/kz_gion_jobs_register.c
+        ../engine/runtime/kz_android_perf.c
         ${PS3RECOMP_SCAFFOLD}
         ${HLE_NID_TABLE}
         "${ENGINE_PPU_HEADER}"
@@ -123,6 +128,10 @@ else()
         main.cpp
         stubs.cpp
         kenzan_game.cpp
+        spu_jobs/kz_job_1018B400.c
+        spu_jobs/kz_job_1018EB80.c
+        spu_jobs/kz_job_1018F480.c
+        spu_jobs/kz_gion_jobs_register.c
         ${PS3RECOMP_SCAFFOLD}
         ${HLE_NID_TABLE}
         "${ENGINE_PPU_HEADER}"

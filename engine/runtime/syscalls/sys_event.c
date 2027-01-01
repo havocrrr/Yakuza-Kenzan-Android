@@ -799,6 +799,45 @@ int sys_event_queue_inject(uint32_t qid, uint64_t source,
     return event_queue_push(q, &evt);
 }
 
+int sys_event_queue_push_by_id_coalesce(uint32_t queue_id,
+                                        uint64_t source, uint64_t data1,
+                                        uint64_t data2,  uint64_t data3)
+{
+    if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX) return -1;
+    sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+    if (!q->active) return -1;
+#ifdef _WIN32
+    EnterCriticalSection(&q->lock);
+#else
+    pthread_mutex_lock(&q->lock);
+#endif
+    if (q->count >= q->capacity) {
+#ifdef _WIN32
+        LeaveCriticalSection(&q->lock);
+#else
+        pthread_mutex_unlock(&q->lock);
+#endif
+        return 0; /* already has pending tick(s); coalesce cleanly */
+    }
+    sys_event_t evt;
+    evt.source = source;
+    evt.data1  = data1;
+    evt.data2  = data2;
+    evt.data3  = data3;
+    q->buffer[q->tail] = evt;
+    q->tail = (q->tail + 1) % q->capacity;
+    q->count++;
+    if (q->count > s_lim_evq_depth.peak) ps3_lim_set(&s_lim_evq_depth, q->count);
+#ifdef _WIN32
+    WakeConditionVariable(&q->not_empty);
+    LeaveCriticalSection(&q->lock);
+#else
+    pthread_cond_signal(&q->not_empty);
+    pthread_mutex_unlock(&q->lock);
+#endif
+    return 0;
+}
+
 int64_t sys_event_port_create(ppu_context* ctx)
 {
     uint32_t id_out_addr = LV2_ARG_PTR(ctx, 0);

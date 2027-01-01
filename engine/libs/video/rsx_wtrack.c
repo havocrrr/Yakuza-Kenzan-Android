@@ -131,10 +131,11 @@ int rsx_wt_query(const void* p, size_t n, uint64_t* stamp)
 {
     uint32_t p0, p1;
     if (s_mode <= 0 || !wt_range(p, n, &p0, &p1)) return 0;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t s = 0;
     for (uint32_t P = p0; P <= p1; P++) {
-        if (!(__atomic_load_n(&s_prot[P], __ATOMIC_SEQ_CST) & 1)) return 0;
-        s += (uint32_t)__atomic_load_n(&s_ver[P], __ATOMIC_SEQ_CST);
+        if (!(__atomic_load_n(&s_prot[P], __ATOMIC_RELAXED) & 1)) return 0;
+        s += (uint32_t)__atomic_load_n(&s_ver[P], __ATOMIC_RELAXED);
     }
     *stamp += s;
     return 1;
@@ -366,10 +367,11 @@ int rsx_wt_query(const void* p, size_t n, uint64_t* stamp)
 {
     uint32_t p0, p1;
     if (s_mode <= 0 || !wt_range(p, n, &p0, &p1)) return 0;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     uint64_t s = 0;
     for (uint32_t P = p0; P <= p1; P++) {
-        if (!(__atomic_load_n(&s_prot[P], __ATOMIC_SEQ_CST) & 1)) return 0;
-        s += (uint32_t)__atomic_load_n(&s_ver[P], __ATOMIC_SEQ_CST);
+        if (!(__atomic_load_n(&s_prot[P], __ATOMIC_RELAXED) & 1)) return 0;
+        s += (uint32_t)__atomic_load_n(&s_ver[P], __ATOMIC_RELAXED);
     }
     *stamp += s;
     return 1;
@@ -475,3 +477,14 @@ void rsx_wt_host_io_begin(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
 void rsx_wt_host_io_end(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
 
 #endif
+
+unsigned long long rsx_wt_fault_count(void)
+{
+#if defined(_WIN32)
+    return (unsigned long long)s_faults;
+#elif defined(__linux__)
+    return (unsigned long long)__atomic_load_n(&s_faults, __ATOMIC_RELAXED);
+#else
+    return 0ull;
+#endif
+}

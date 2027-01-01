@@ -490,6 +490,68 @@ static void page_graphics(Rows& R)
         .st(s_ui.dof == 1 && !s_census && !ps3_title_view_provided() ? "No game camera yet: off everywhere until you play." : "");
     mrow_toggle(R, "edge", "Edge blur", s_ui.edge_blur, [](bool on) { s_ui.edge_blur = on; apply_setting(V_EDGE_BLUR, on ? "1" : "0"); })
         .d("The game's soft screen edges.").c(0).live(V_EDGE_BLUR);
+    /* (Kenzan v39) Live ambient NPC crowd density & shadow draw/caster range (persisted to overlay.ini). */
+    { static const char* const kCrowdLbl[] = { "Minimal (6)", "Low (12)", "Medium (20)", "High (32)", "Vanilla (190)" };
+      static const char* const kCrowdVal[] = { "6", "12", "20", "32", "190" };
+      const char* ce = getenv("KZ_CROWD_CAP");
+      const int cv = (ce && ce[0]) ? atoi(ce) : 12;
+      const int csel = cv <= 8 ? 0 : cv <= 15 ? 1 : cv <= 26 ? 2 : cv <= 64 ? 3 : 4;
+      mrow_choice(R, "crowd", "NPC crowd density", vs(kCrowdLbl, 5), csel, [](int i) {
+          ps3_setting_apply("KZ_CROWD_CAP", kCrowdVal[i]);
+          extra_set("KZ_CROWD_CAP", kCrowdVal[i]);
+      }).d("Limits ambient street pedestrians across towns (never removes story, shop, or combat NPCs).")
+        .c(csel >= 3 ? 3 : csel == 2 ? 2 : 1).ex("KZ_CROWD_CAP")
+        .st("Applies live to WandererManager across Gion, Rakugai, and town areas."); }
+    { static const char* const kShLbl[] = { "Ultra Perf (16m)", "Performance (20m)", "Balanced (32m)", "Vanilla (64m)" };
+      static const char* const kShVal[] = { "16", "20", "32", "64" };
+      const char* se = getenv("KZ_SHADOW_RANGE");
+      const float sv = (se && se[0]) ? (float)atof(se) : 32.0f;
+      const int ssel = sv <= 18.0f ? 0 : sv <= 26.0f ? 1 : sv <= 48.0f ? 2 : 3;
+      mrow_choice(R, "shrange", "Shadow distance", vs(kShLbl, 4), ssel, [](int i) {
+          ps3_setting_apply("KZ_SHADOW_RANGE", kShVal[i]);
+          extra_set("KZ_SHADOW_RANGE", kShVal[i]);
+      }).d("Shadow frustum and shadow-caster stage mesh culling range. Lower cuts CPU & GPU draw calls.")
+        .c(ssel == 3 ? 3 : ssel == 2 ? 2 : 1).ex("KZ_SHADOW_RANGE")
+        .st("Updates both shadow frustum (+range) and CPU shadow-caster culling (-range) live."); }
+    { static const char* const kPrLbl[] = { "Ultra Perf (28m)", "Performance (40m)", "Balanced (55m)", "Far (75m)", "Very Far (100m)", "Ultra Far (130m)", "Vanilla (Off)" };
+      static const char* const kPrVal[] = { "28", "40", "55", "75", "100", "130", "0" };
+      const char* pe = getenv("KZ_PROP_DIST");
+      const float pv = (pe && pe[0]) ? (float)atof(pe) : 55.0f;
+      const int psel = (pv <= 0.5f) ? 6 : (pv <= 34.0f) ? 0 : (pv <= 47.0f) ? 1 : (pv <= 65.0f) ? 2 : (pv <= 87.0f) ? 3 : (pv <= 115.0f) ? 4 : 5;
+      mrow_choice(R, "propdist", "Prop draw distance", vs(kPrLbl, 7), psel, [](int i) {
+          ps3_setting_apply("KZ_PROP_DIST", kPrVal[i]);
+          extra_set("KZ_PROP_DIST", kPrVal[i]);
+      }).d("Sky-safe per-prop stage mesh culling distance. Excludes sky domes and large backdrops.")
+        .c(psel == 6 ? 3 : psel >= 3 ? 2 : 1).ex("KZ_PROP_DIST")
+        .st("Applies live in Gion & town stages without clipping or flickering the sky."); }
+    { static const char* const kScLbl[] = { "Off", "Gentle", "Balanced", "Aggressive" };
+      static const char* const kScVal[] = { "0", "1", "2", "3" };
+      const char* se = getenv("KZ_SIZE_CULL");
+      int ssel = (se && se[0]) ? atoi(se) : 1;
+      if (ssel < 0) ssel = 0;
+      if (ssel > 3) ssel = 3;
+      mrow_choice(R, "sizecull", "Small prop cull", vs(kScLbl, 4), ssel, [](int i) {
+          ps3_setting_apply("KZ_SIZE_CULL", kScVal[i]);
+          extra_set("KZ_SIZE_CULL", kScVal[i]);
+      }).d("Size-biased per-mesh culling: trims tiny distant clutter while keeping buildings at full distance.")
+        .c(ssel == 0 ? 3 : ssel == 1 ? 2 : 1).ex("KZ_SIZE_CULL")
+        .st("Applies live. Keeps all 5m+ structures untouched and never culls under 17-28m."); }
+    { const char* ape = getenv("PS3RECOMP_VK_PIPE_ASYNC");
+      const bool ap_on = !(ape && ape[0] == '0');
+      mrow_toggle(R, "asyncpipe", "Async shader compile", ap_on, [](bool on) {
+          setenv("PS3RECOMP_VK_PIPE_ASYNC", on ? "1" : "0", 1);
+          extra_set("PS3RECOMP_VK_PIPE_ASYNC", on ? "1" : "0");
+      }).d("Offload cold pipeline compiles to a background thread (never skips HUD, fades, or G-buffer).")
+        .c(0).ex("PS3RECOMP_VK_PIPE_ASYNC")
+        .st("Takes effect on next launch. Turn off if you ever notice any pop-in on new shaders."); }
+    { const char* te = getenv("KZ_TURNIP");
+      const bool tp_on = (te && te[0] == '1');
+      mrow_toggle(R, "turnipdrv", "Turnip Vulkan driver", tp_on, [](bool on) {
+          setenv("KZ_TURNIP", on ? "1" : "0", 1);
+          extra_set("KZ_TURNIP", on ? "1" : "0");
+      }).d("Use bundled Mesa Turnip (Freedreno) instead of stock Adreno Vulkan driver. Auto-falls back to stock if load fails.")
+        .c(0).ex("KZ_TURNIP")
+        .st("Takes effect on next launch. Turn off to revert to stock Qualcomm Adreno driver."); }
 }
 
 /* ---- Audio: volume and the languages (the lists are this disc's) ---- */
@@ -555,6 +617,15 @@ static void page_audio(Rows& R)
     if (s_lang.nvoice == 1) R.back().st(sfmt("This disc has one dub: %s.", lang_brief(s_lang.voice[0])));
     lang_opts(V_TEXT_LANG, s_lang.text, s_lang.ntext, R, "text", "Text", "Menus, HUD and subtitles.");
     if (!s_lang.ntext && !s_census) R.back().st("No language files found on this disc.", true);
+    /* (Kenzan v42) Live toggle to offload _cellsurMixerMain to LITTLE cores (0x07). */
+    { const char* ae = getenv("KZ_AUDIO_LITTLE");
+      const bool aon = (ae && ae[0]) ? (atoi(ae) != 0) : false;
+      mrow_toggle(R, "audiolittle", "Audio mixer on LITTLE cores", aon, [](bool on) {
+          ps3_setting_apply("KZ_AUDIO_LITTLE", on ? "1" : "0");
+          extra_set("KZ_AUDIO_LITTLE", on ? "1" : "0");
+      }).d("Moves the PS3 surround mixer off Big cores to reduce heat and free CPU for frames. Turn Off if audio crackles.")
+        .c(0).ex("KZ_AUDIO_LITTLE")
+        .st("Applies live to _cellsurMixerMain without restarting."); }
 }
 
 static void page_controls(Rows& R)
@@ -1177,8 +1248,17 @@ static void slider_to(const MRow& r, float v)
 static bool focusable(const MRow& r) { return r.kind != RK_HEAD; }
 
 /* ---- layout (720-line units) ------------------------------------------------------ */
+#ifdef __ANDROID__
+enum { L_PANEL = 820, L_RAILX = 18, L_RAILY = 72, L_RAILB = 54, L_RAILGAP = 8, L_COLX = 92, L_COLW = 610,
+       L_TOP = 20, L_BOTTOM = 18, L_ROWH = 58, L_ROWGAP = 5, L_HEADH = 34, L_LISTH = 40, L_CARDW = 350, L_CARDM = 22 };
+#else
 enum { L_PANEL = 780, L_RAILX = 24, L_RAILY = 84, L_RAILB = 44, L_RAILGAP = 6, L_COLX = 100, L_COLW = 560,
        L_TOP = 26, L_BOTTOM = 22, L_ROWH = 50, L_ROWGAP = 2, L_HEADH = 30, L_LISTH = 34, L_CARDW = 360, L_CARDM = 26 };
+#endif
+static bool  s_touch_drag_active = false;
+static bool  s_touch_drag_scrolled = false;
+static float s_touch_drag_start_y = 0.0f;
+static float s_touch_drag_last_y = 0.0f;
 static float row_h(const MRow& r) { return S(r.kind == RK_HEAD ? L_HEADH : r.compact ? L_LISTH : L_ROWH); }
 
 struct Card {
@@ -1313,8 +1393,14 @@ static void draw_row(ImDrawList* dl, const MRow& r, ImVec2 a, ImVec2 b, bool foc
         txt_spaced(dl, f_semi(), 12, ImVec2(a.x + S(16), y), r.head_col ? r.head_col : C_MUTED, r.label.c_str(), 1.5f);
         return;
     }
-    if (focus) rect(dl, a, b, rgba(255, 255, 255, 0.07f), 8);
-    else if (mouse && hov(a, b)) rect(dl, a, b, rgba(255, 255, 255, 0.035f), 8);
+    if (focus) {
+        rect(dl, a, b, rgba(255, 255, 255, 0.09f), 10);
+        rect(dl, ImVec2(a.x, a.y + S(8)), ImVec2(a.x + S(3.5f), b.y - S(8)), acc(), 2);
+    } else if (mouse && hov(a, b)) {
+        rect(dl, a, b, rgba(255, 255, 255, 0.055f), 10);
+    } else {
+        rect(dl, a, b, rgba(255, 255, 255, 0.025f), 10);
+    }
     const float cy = (a.y + b.y) * 0.5f;
     const float lx = a.x + S(16) + (r.indent ? S(20) : 0.0f);
     const float lpx = r.indent ? 15.0f : 16.0f;
@@ -1336,16 +1422,18 @@ static void draw_row(ImDrawList* dl, const MRow& r, ImVec2 a, ImVec2 b, bool foc
         rect(dl, ImVec2(x, cy - S(8)), ImVec2(x + w, cy + S(8)), rgba(242, 163, 58, d ? 0.08f : 0.18f), 4);
         txt(dl, f_semi(), 10.5f, ImVec2(x + S(5), cy - S(7)), dim(C_AMBER, d), "SAVE");
     }
-    const bool click = mouse && !d && ImGui::IsMouseClicked(0);
+    const bool click = mouse && !d && !s_touch_drag_scrolled && ImGui::IsMouseReleased(0);
     auto choice_block = [&](float bx, const std::string& val, int cur, int n, bool arrows) {
         /* "<  value  >" with the place in the list under it */
         const ImU32 ac = dim(C_MUTED2, d);
-        const ImVec2 pa(bx, cy - S(15)), pb(bx + S(30), cy + S(15));
-        const ImVec2 na(bx + S(178), cy - S(15)), nb(bx + S(208), cy + S(15));
+        const ImVec2 pa(bx - S(6), cy - S(20)), pb(bx + S(36), cy + S(20));
+        const ImVec2 na(bx + S(172), cy - S(20)), nb(bx + S(214), cy + S(20));
         if (arrows) {
             const bool hp = mouse && hov(pa, pb), hn = mouse && hov(na, nb);
-            txt(dl, f_reg(), 20, ImVec2(bx + S(10), cy - S(14)), hp && !d ? C_TEXT : ac, "\xE2\x80\xB9");
-            txt(dl, f_reg(), 20, ImVec2(bx + S(188), cy - S(14)), hn && !d ? C_TEXT : ac, "\xE2\x80\xBA");
+            rect(dl, pa, pb, hp && !d ? acc_soft() : rgba(255, 255, 255, 0.06f), 8);
+            rect(dl, na, nb, hn && !d ? acc_soft() : rgba(255, 255, 255, 0.06f), 8);
+            txt(dl, f_bold(), 22, ImVec2(bx + S(9), cy - S(14)), hp && !d ? IM_COL32_WHITE : C_TEXT, "\xE2\x80\xB9");
+            txt(dl, f_bold(), 22, ImVec2(bx + S(187), cy - S(14)), hn && !d ? IM_COL32_WHITE : C_TEXT, "\xE2\x80\xBA");
             if (click && hp) row_step(r, -1);
             else if (click && hn) row_step(r, 1);
         }
@@ -1763,6 +1851,34 @@ static void draw_menu(double now)
         const ImVec2 base = ImGui::GetCursorScreenPos();
         const float sy = ImGui::GetScrollY();
         const bool rmouse = mouse && ImGui::IsWindowHovered();
+        if (rmouse && s_drag_id.empty()) {
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+            if (ImGui::IsMouseClicked(0)) {
+                s_touch_drag_active = true;
+                s_touch_drag_scrolled = false;
+                s_touch_drag_start_y = mp.y;
+                s_touch_drag_last_y = mp.y;
+            }
+        }
+        if (s_touch_drag_active) {
+            if (!ImGui::IsMouseDown(0)) {
+                s_touch_drag_active = false;
+            } else {
+                const float my = ImGui::GetIO().MousePos.y;
+                if (!s_touch_drag_scrolled && fabsf(my - s_touch_drag_start_y) > S(10)) {
+                    s_touch_drag_scrolled = true;
+                }
+                if (s_touch_drag_scrolled) {
+                    const float dy_px = s_touch_drag_last_y - my;
+                    const float max_sy = ImGui::GetScrollMaxY();
+                    float nsy = ImGui::GetScrollY() + dy_px;
+                    if (nsy < 0.0f) nsy = 0.0f;
+                    if (nsy > max_sy) nsy = max_sy;
+                    ImGui::SetScrollY(nsy);
+                }
+                s_touch_drag_last_y = my;
+            }
+        }
         float off = 0;
         for (int i = 0; i < n; i++) {
             const MRow& r = R[(size_t)i];
@@ -1785,10 +1901,11 @@ static void draw_menu(double now)
         ImGui::Dummy(ImVec2(cw, off > 0 ? off : 1.0f));
         const float maxs = ImGui::GetScrollMaxY();
         ImGui::EndChild();
-        if (maxs > 0.5f) {   /* a slim scroll indicator */
-            const float th = rows_h * rows_h / (rows_h + maxs), ty = rows_y + (rows_h - th) * (sy / maxs);
-            rect(dl, ImVec2(cx + cw + S(6), rows_y), ImVec2(cx + cw + S(9), rows_y + rows_h), rgba(255, 255, 255, 0.06f), 2);
-            rect(dl, ImVec2(cx + cw + S(6), ty), ImVec2(cx + cw + S(9), ty + th), rgba(255, 255, 255, 0.28f), 2);
+        if (!ImGui::IsMouseDown(0)) s_touch_drag_scrolled = false;
+        if (maxs > 0.5f) {   /* touch-friendly scroll indicator */
+            const float th = std::max(S(32), rows_h * rows_h / (rows_h + maxs)), ty = rows_y + (rows_h - th) * (sy / maxs);
+            rect(dl, ImVec2(cx + cw + S(8), rows_y), ImVec2(cx + cw + S(14), rows_y + rows_h), rgba(255, 255, 255, 0.08f), 3);
+            rect(dl, ImVec2(cx + cw + S(8), ty), ImVec2(cx + cw + S(14), ty + th), acc(0.75f), 3);
         }
     }
 
@@ -1803,8 +1920,12 @@ static void draw_menu(double now)
           x += w + S(5);
       };
       auto label = [&](const char* t) { txt(dl, f_reg(), 13, ImVec2(x, cyf - S(9)), C_MUTED2, t); x += tw(f_reg(), 13, t) + S(14); };
+#ifdef __ANDROID__
+      label("Drag list to scroll  \xC2\xB7  Tap < > to change  \xC2\xB7  Auto-saved");
+#else
       keycap("L1"); keycap("R1"); label("Tabs");
       keycap("F3"); label("PS3 look");
+#endif
       if (s_sub) { keycap("Esc"); label("Back"); }
       /* Resume, Quit game */
       const float rw = tw(f_bold(), 14, "Resume") + S(40), qw = tw(f_semi(), 14, "Quit game") + S(32);

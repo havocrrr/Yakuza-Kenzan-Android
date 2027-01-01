@@ -465,6 +465,32 @@ int64_t sys_timer_usleep(ppu_context* ctx)
     { static long spin_us = -1;
       if (spin_us < 0) { const char* e = getenv("PS3_USLEEP_SPIN_US"); spin_us = e ? atol(e) : 0; if (spin_us < 0) spin_us = 0; }
       if (usec > 0 && usec <= (uint64_t)spin_us) {
+#if defined(__aarch64__)
+          /* v28: zero-syscall ARM64 cntvct_el0 spin. Kenzan's SPU poll (lr=0x0005E298)
+           * calls usleep(4) ~2,000x/frame; capping usec<=4 to a 1 us pause avoids
+           * 4 us wake-up overshoot and ~7 ms/fr of sched_yield() kernel overhead while
+           * still giving SPUs breathing room between lwarx/stwcx polls. */
+          static uint64_t s_cntfrq = 0;
+          if (!s_cntfrq) {
+              uint64_t f;
+              __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+              s_cntfrq = f ? f : 19200000ull;
+          }
+          const uint64_t eff_us = (usec <= 4) ? 1ull : usec;
+          const uint64_t ticks = (s_cntfrq * eff_us) / 1000000ull;
+          uint64_t t0, now;
+          __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t0));
+          const uint64_t deadline = t0 + (ticks ? ticks : 1ull);
+          static _Thread_local unsigned s_poll_seq = 0;
+          if ((++s_poll_seq & 31u) == 0u) {
+              sched_yield();
+          }
+          for (;;) {
+              for (int k = 0; k < 16; k++) __asm__ volatile("yield" ::: "memory");
+              __asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+              if (now >= deadline) break;
+          }
+#else
           struct timespec t0, now;
           clock_gettime(CLOCK_MONOTONIC, &t0);
           const uint64_t deadline = (uint64_t)t0.tv_sec * 1000000000ull + (uint64_t)t0.tv_nsec + usec * 1000ull;
@@ -472,6 +498,7 @@ int64_t sys_timer_usleep(ppu_context* ctx)
               sched_yield();
               clock_gettime(CLOCK_MONOTONIC, &now);
           } while ((uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec < deadline);
+#endif
           return CELL_OK;
       } }
     if (usec > 0) {

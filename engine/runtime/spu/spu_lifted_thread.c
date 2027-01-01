@@ -1,3 +1,7 @@
+#ifdef __ANDROID__
+#include <pthread.h>
+#include <sys/resource.h>
+#endif
 /* spu_lifted_thread.c -- see spu_lifted_thread.h for what this is for. */
 
 #include "spu_lifted_thread.h"
@@ -59,12 +63,48 @@ void spu_lifted_thread_setup(spu_context* ctx, const spu_lifted_thread_desc* d)
      * they enter a lifted function directly rather than starting a thread. */
 }
 
+
+static spu_context* volatile s_kz_spu_slots[8];
+
+void spu_kz_snapshot_pcs(char* out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    int pos = 0;
+    out[0] = 0;
+    for (int i = 0; i < 8 && pos < (int)cap - 36; i++) {
+        spu_context* c = __atomic_load_n(&s_kz_spu_slots[i], __ATOMIC_ACQUIRE);
+        if (!c) continue;
+        uint32_t sid = __atomic_load_n(&c->spu_id, __ATOMIC_RELAXED) & 0xFFFFu;
+        uint32_t pc  = __atomic_load_n(&c->pc, __ATOMIC_RELAXED) & 0x3FFFFu;
+        int img      = __atomic_load_n(&c->image_id, __ATOMIC_RELAXED);
+        int ovl      = __atomic_load_n(&c->resident_ovl, __ATOMIC_RELAXED);
+        int tsk      = __atomic_load_n(&c->resident_task, __ATOMIC_RELAXED);
+        pos += snprintf(out + pos, cap - (size_t)pos, "%s%X=i%d:o%d:t%d@%05X",
+                        pos ? " " : "", sid, img, ovl, tsk, pc);
+    }
+}
+
 void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
 {
     spu_lifted_thread_result r;
     memset(&r, 0, sizeof(r));
     if (!ctx) { if (out) *out = r; return; }
 
+#ifdef __ANDROID__
+    { char _tn[16]; snprintf(_tn, sizeof _tn, "spu_%X", ctx->spu_id & 0xFFFFu); pthread_setname_np(pthread_self(), _tn);
+      const char* _ne = getenv("PS3_SPU_NICE");
+      int _nice = (_ne && *_ne) ? atoi(_ne) : 5;
+      setpriority(PRIO_PROCESS, 0, _nice);
+      extern void kz_perf_pin_spu_core(const char*); kz_perf_pin_spu_core(_tn); }
+#endif
+    int _kz_slot = -1;
+    for (int _si = 0; _si < 8; _si++) {
+        spu_context* _exp = NULL;
+        if (__atomic_compare_exchange_n(&s_kz_spu_slots[_si], &_exp, ctx, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            _kz_slot = _si;
+            break;
+        }
+    }
     fprintf(stderr, "[SPU] tid=0x%X RUNNING lifted image entry=0x%05X (image %d)\n",
             ctx->spu_id, ctx->pc, ctx->image_id);
     fflush(stderr);
@@ -129,6 +169,7 @@ void spu_lifted_thread_run(spu_context* ctx, spu_lifted_thread_result* out)
      * The fallback and interpreter paths are unchanged: neither runs a context
      * through here, so both keep the engine they had for as long as they had
      * it. */
+    if (_kz_slot >= 0) __atomic_store_n(&s_kz_spu_slots[_kz_slot], (spu_context*)NULL, __ATOMIC_RELEASE);
     spu_mfc_release(ctx);
 
     if (out) *out = r;

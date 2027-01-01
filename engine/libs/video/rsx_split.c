@@ -62,12 +62,81 @@ int rsx_draw_engine_ready(void);
 
 void (*g_rsx_drain_end_hook)(void);   /* rsx_split.h */
 
+#if defined(_WIN32) || defined(__linux__)
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <intrin.h>
 #pragma comment(lib, "synchronization.lib")   /* WaitOnAddress / WakeByAddressSingle */
 #include "../../runtime/platform/host_place.h"
+#else
+#include <pthread.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
+#include <sys/prctl.h>
+#include <linux/futex.h>
+#include <time.h>
+#ifdef __ANDROID__
+#include "../../runtime/kz_android_perf.h"
+#endif
+typedef int32_t LONG;
+typedef int64_t LONG64;
+typedef uint64_t ULONGLONG;
+typedef uint32_t DWORD;
+typedef void* LPVOID;
+typedef void VOID;
+typedef void* PVOID;
+typedef pthread_t HANDLE;
+#define WINAPI
+#define __declspec(x) __attribute__((aligned(64)))
+static inline u64 sp_rdtsc(void) {
+#if defined(__aarch64__)
+    u64 v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v;
+#elif defined(__x86_64__)
+    u32 lo, hi; __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi)); return ((u64)hi << 32) | lo;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+#endif
+}
+static inline void sp_cpu_pause(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    __asm__ volatile("pause" ::: "memory");
+#endif
+}
+#define __rdtsc() sp_rdtsc()
+#define _mm_pause() sp_cpu_pause()
+static inline LONG InterlockedExchange(volatile LONG* p, LONG v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+static inline LONG64 InterlockedExchange64(volatile LONG64* p, LONG64 v) { return __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+static inline void WaitOnAddress(volatile void* addr, const void* cmp, size_t sz, uint32_t ms) {
+    (void)sz;
+    const uint32_t expected = *(const uint32_t*)cmp;
+    if (__atomic_load_n((volatile int64_t*)addr, __ATOMIC_ACQUIRE) != *(const int64_t*)cmp) return;
+    struct timespec ts = { (time_t)(ms / 1000u), (long)((ms % 1000u) * 1000000u) };
+    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
+}
+static inline void WakeByAddressSingle(void* addr) {
+    syscall(SYS_futex, (uint32_t*)addr, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+static inline ULONGLONG GetTickCount64(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (ULONGLONG)ts.tv_sec * 1000ull + (ULONGLONG)ts.tv_nsec / 1000000ull;
+}
+static inline void ps3_host_place_self_once(int role) {
+    (void)role;
+    prctl(PR_SET_NAME, "rsx_exec", 0, 0, 0);
+    setpriority(PRIO_PROCESS, 0, -4);
+#ifdef __ANDROID__
+    kz_perf_pin_big_core("rsx_exec");
+#endif
+}
+#ifndef PS3_PLACE_RSX
+#define PS3_PLACE_RSX 0
+#endif
+#endif
 
 _Static_assert(offsetof(rsx_dispatch, vp) == offsetof(rsx_dispatch, regs) + sizeof(u32) * RSX_DSP_NUM_REGS,
                "rsx_split: regs and vp must be one run");
@@ -142,6 +211,7 @@ static inline u64 sp_load_r(void) { return (u64)__atomic_load_n(&s_sp_r, __ATOMI
  * its stack that fall in the exe's code (exe+offset, resolved offline with the
  * PDB). The target is suspended only for the register read and an 8 KB stack
  * copy: nothing that takes a lock or allocates runs while it is stopped. */
+#ifdef _WIN32
 static const char* const s_diag_name[RSX_DIAG_N] = { "walker", "rsx_exec", "rsx_vk_record" };
 static struct { HANDLE h; DWORD tid; const char* volatile what; volatile ULONGLONG since; } s_diag[RSX_DIAG_N];
 static __declspec(thread) int t_diag_who = -1;
@@ -240,6 +310,13 @@ int rsx_stall_snapshot(char* buf, int size)
     }
     return k;
 }
+
+#else
+int (*g_rsx_diag_backend)(char* buf, int size);
+void rsx_diag_thread_here(int who) { (void)who; }
+void rsx_diag_wait(const char* what) { (void)what; }
+int  rsx_stall_snapshot(char* buf, int size) { (void)buf; (void)size; return 0; }
+#endif
 
 /* ---- the walker's side ------------------------------------------------- */
 
@@ -456,7 +533,11 @@ static void sp_exec(const u8* p, rsx_dispatch* e)
     }
 }
 
+#ifdef _WIN32
 static DWORD WINAPI sp_exec_thread(LPVOID arg)
+#else
+static void* sp_exec_thread(void* arg)
+#endif
 {
     (void)arg;
     /* the draw engine's thread: the RSX role (PS3_CPU_PLACE / PS3_HIGHQOS / PS3_PLACE_PRIO) */
@@ -560,7 +641,12 @@ static int sp_init(void)
 {
     s_sp.a = (rsx_dispatch*)calloc(1, sizeof(rsx_dispatch));
     s_sp.sent = (u8*)malloc((size_t)RSX_DSP_BLK_COUNT * RSX_DSP_BLK_BYTES);
+#ifdef _WIN32
     s_sp.ring = (u8*)VirtualAlloc(NULL, SP_RING, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+#else
+    { void* m = mmap(NULL, SP_RING, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      s_sp.ring = (m == MAP_FAILED) ? NULL : (u8*)m; }
+#endif
     if (!s_sp.a || !s_sp.sent || !s_sp.ring) goto fail;
     {   /* the walker's instance: the engine's sinks as events (only those the engine has) */
         const rsx_dispatch* e = rsx_draw_engine_dsp();
@@ -579,6 +665,7 @@ static int sp_init(void)
         s_sp.a->mgen = &s_sp.mgen;
         s_sp.a->limit_hook = rec_limit;
     }
+#ifdef _WIN32
     {   /* rdtsc ticks per microsecond, over 2 ms */
         LARGE_INTEGER f, a, b;
         QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
@@ -605,6 +692,29 @@ fail:
     fprintf(stderr, "[rsx split] could not start (memory or thread): one thread, as before\n");
     free(s_sp.a); free(s_sp.sent);
     if (s_sp.ring) VirtualFree(s_sp.ring, 0, MEM_RELEASE);
+#else
+    {
+#if defined(__aarch64__)
+        u64 frq = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+        s_sp.ticks_us = frq / 1000000ull;
+#else
+        s_sp.ticks_us = 1000;
+#endif
+        if (!s_sp.ticks_us) s_sp.ticks_us = 19;
+    }
+    s_sp_w = s_sp_r = 0;
+    s_sp.wl = s_sp.rc = s_sp.pub = s_sp.label_pos = 0;
+    if (pthread_create(&s_sp.thread, NULL, sp_exec_thread, NULL) != 0) goto fail;
+    s_sp.inited = 1;
+    fprintf(stderr, "[rsx split] Android POSIX: draw engine on rsx_exec thread, FIFO walker on rsx_drain (tid %ld), %u MB ring "
+                    "(PS3RECOMP_RSX_SPLIT=0 = one thread)\n",
+            (long)syscall(SYS_gettid), SP_RING >> 20);
+    return 1;
+fail:
+    fprintf(stderr, "[rsx split] could not start (memory or thread): one thread, as before\n");
+    free(s_sp.a); free(s_sp.sent);
+    if (s_sp.ring) munmap(s_sp.ring, SP_RING);
+#endif
     s_sp.a = NULL; s_sp.sent = NULL; s_sp.ring = NULL;
     s_sp.failed = 1;
     return 0;

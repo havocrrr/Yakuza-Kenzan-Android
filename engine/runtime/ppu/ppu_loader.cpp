@@ -1118,8 +1118,24 @@ extern "C" void ppu_resv_line_note(uint64_t ea)
 static inline void ppu_toc_note_write(uint32_t ea, uint32_t n);
 extern "C" int ppu_stwcx32(uint64_t ea, uint32_t expected, uint32_t val)
 {
-    ppu_toc_note_write((uint32_t)ea, 4);
     uint32_t exp_raw = __builtin_bswap32(expected);
+    if (val == expected && !resv_diag()) {
+        /* v32: read-only lwarx/stwcx atomic-load fast path (e.g. Kenzan SPU poll
+         * lr=0x0005E298 / 0x000A3B44 ~108k/s). Preserves SEQ_CST visibility and
+         * reservation-loss checks without taking resv_lock/lockline locks or
+         * issuing redundant SPU coherence notifications when no byte changes. */
+        const int noted = t_resv_noted;
+        t_resv_noted = 0;
+        if (resv_off())
+            return (__atomic_load_n((uint32_t*)(vm_base + ea), __ATOMIC_SEQ_CST) == exp_raw) ? 1 : 0;
+        ppu_context* self = g_active_ctx;
+        int ok = (!self || self->reserve_addr == (uint32_t)ea) &&
+                 (!noted || spu_coh_ppu_holds((uint32_t)ea)) &&
+                 (__atomic_load_n((uint32_t*)(vm_base + ea), __ATOMIC_SEQ_CST) == exp_raw);
+        if (noted) spu_coh_ppu_drop();
+        return ok ? 1 : 0;
+    }
+    ppu_toc_note_write((uint32_t)ea, 4);
     uint32_t new_raw = __builtin_bswap32(val);
     if (resv_off())
         return __atomic_compare_exchange_n((uint32_t*)(vm_base + ea), &exp_raw, new_raw,

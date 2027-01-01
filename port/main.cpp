@@ -1,3 +1,5 @@
+#include <time.h>
+#include "../engine/runtime/kz_android_perf.h"
 /*
  * ps3recomp game project -- entry point template.
  *
@@ -39,6 +41,15 @@
 #include "win32_compat.h"
 #include "ps3emu/ps3_ftrace.h"   /* PS3_FTRACE: present spans */
 #include "ps3emu/ps3_toggles.h"  /* PS3_TOGGLE_FILE: knobs switched while the game runs */
+#ifdef __ANDROID__
+#include <sys/resource.h>
+#endif
+static volatile unsigned long long s_kz_drain_ns = 0;
+static volatile unsigned long long s_kz_pres_ns = 0;
+static volatile unsigned long long s_kz_kickw_ns = 0;
+extern "C" unsigned long long kz_android_drain_ns(void) { return __atomic_load_n(&s_kz_drain_ns, __ATOMIC_RELAXED); }
+extern "C" unsigned long long kz_android_pres_ns(void) { return __atomic_load_n(&s_kz_pres_ns, __ATOMIC_RELAXED); }
+extern "C" unsigned long long kz_android_kickw_ns(void) { return __atomic_load_n(&s_kz_kickw_ns, __ATOMIC_RELAXED); }
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <pthread.h>
@@ -222,6 +233,200 @@ extern "C" volatile int ps3_tb_scale_pct;
 extern "C" __attribute__((weak)) volatile int ps3_tb_scale_pct;
 #endif
 
+/* v39: Live game-side PPU shadow-range (both +srange frustum & -srange shadow-caster stage mesh culler)
+ * and WandererManager ambient pedestrian crowd-cap + active-radius patches (value-guarded at boot).
+ * - Shadow frustum range: 0x00B39BF0 (be32 float, original +64.0f = 0x42800000) -> +KZ_SHADOW_RANGE (default 32.0m).
+ * - Shadow-caster CPU stage-mesh culler: 0x00B39BC0 (be32 float, original -64.0f = 0xC2800000) -> -KZ_SHADOW_RANGE.
+ *   Used strictly in func_001124A4 (shadow-caster pass; immediately restores g_cull_ctx+0xC) & func_0011352C (100% sky-safe).
+ * - Ambient pedestrian crowd cap: virtual hook on func_003C1FEC (WandererManager::update, vtable 0x102EF890),
+ *   setting this+0x1D8 (max_wanderers) and scaling 0x00B49830/0x00B49828 active/despawn sphere radius live. */
+#include "ps3emu/ps3_settings.h"
+
+static inline uint32_t kz_vm_r32(uint32_t ea) {
+    uint32_t v = 0;
+    memcpy(&v, vm_base + ea, 4);
+    return __builtin_bswap32(v);
+}
+static inline void kz_vm_w32(uint32_t ea, uint32_t v) {
+    uint32_t be = __builtin_bswap32(v);
+    __atomic_store_n((uint32_t*)(vm_base + ea), be, __ATOMIC_RELEASE);
+}
+static inline uint32_t kz_f32_to_u32(float f) {
+    uint32_t u = 0;
+    memcpy(&u, &f, 4);
+    return u;
+}
+
+static inline float kz_u32_to_f32(uint32_t u) {
+    float f = 0.0f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static int s_kz_shadow_pos_ok = 0;
+static int s_kz_shadow_neg_ok = 0;
+static int s_kz_wrad_ok = 0;
+
+/* v43: Live sky-safe per-prop stage mesh cull distance (meters; 0 = Vanilla Off, default 55m).
+ * Exported so libInfamous2Game.so can read it live via dlsym(RTLD_DEFAULT, "g_kz_prop_cull_dist"). */
+extern "C" __attribute__((visibility("default"))) volatile float g_kz_prop_cull_dist = 55.0f;
+
+/* v43l: Live size-biased per-mesh stage culling (0 = Off, 1 = Gentle [default], 2 = Balanced, 3 = Aggressive).
+ * Trims tiny distant clutter meshes while keeping 5m+ structures at full KZ_PROP_DIST. */
+extern "C" __attribute__((visibility("default"))) volatile int32_t g_kz_size_cull_mode = 1;
+
+static int kz_size_cull_apply(const char* val) {
+    int32_t m = (val && val[0]) ? (int32_t)atoi(val) : 1;
+    if (m < 0) m = 0;
+    if (m > 3) m = 3;
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", (int)m);
+    setenv("KZ_SIZE_CULL", buf, 1);
+    __atomic_store_n(&g_kz_size_cull_mode, m, __ATOMIC_RELEASE);
+    fprintf(stderr, "[kz_ppu_patch] size_cull_mode=%d (%s)\n", (int)m,
+            m == 0 ? "Off" : (m == 1 ? "Gentle" : (m == 2 ? "Balanced" : "Aggressive")));
+    return 0;
+}
+
+static int kz_prop_dist_apply(const char* val) {
+    float d = (val && val[0]) ? (float)atof(val) : 55.0f;
+    if (d <= 0.5f) {
+        d = 0.0f;
+        setenv("KZ_PROP_DIST", "0", 1);
+    } else {
+        if (d < 20.0f) d = 20.0f;
+        if (d > 200.0f) d = 200.0f;
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%.0f", d);
+        setenv("KZ_PROP_DIST", buf, 1);
+    }
+    __atomic_store_n((uint32_t*)&g_kz_prop_cull_dist, kz_f32_to_u32(d), __ATOMIC_RELEASE);
+    fprintf(stderr, "[kz_ppu_patch] prop_cull_dist=%.1fm (sky-safe)\n", d);
+    return 0;
+}
+
+static float kz_radius_for_crowd_cap(uint32_t cap) {
+    if (cap >= 182u) return 32.0f; /* Vanilla */
+    if (cap >= 28u)  return 24.0f; /* High (32) */
+    if (cap >= 18u)  return 22.0f; /* Medium (20) */
+    if (cap >= 10u)  return 20.0f; /* Low (12, v38 verified) */
+    return 16.0f;                  /* Minimal (6) */
+}
+
+static void kz_write_wanderer_radius(float wrad) {
+    if (!vm_base || !s_kz_wrad_ok) return;
+    if (wrad < 10.0f) wrad = 10.0f;
+    if (wrad > 32.0f) wrad = 32.0f;
+    const float wrad_alt = wrad * 0.875f; /* preserve 28/32 ratio */
+    kz_vm_w32(0x00B49830u, kz_f32_to_u32(wrad));
+    kz_vm_w32(0x00B49828u, kz_f32_to_u32(wrad_alt));
+    fprintf(stderr, "[kz_ppu_patch] wanderer_radius 0x00B49830/28 -> %.1fm/%.1fm\n", wrad, wrad_alt);
+}
+
+static int kz_shadow_range_apply(const char* val) {
+    if (!vm_base || (!s_kz_shadow_pos_ok && !s_kz_shadow_neg_ok)) return 0;
+    float srange = (val && val[0]) ? (float)atof(val) : 32.0f;
+    if (srange < 8.0f) srange = 8.0f;
+    if (srange > 64.0f) srange = 64.0f;
+    if (s_kz_shadow_pos_ok) kz_vm_w32(0x00B39BF0u, kz_f32_to_u32(srange));
+    if (s_kz_shadow_neg_ok) kz_vm_w32(0x00B39BC0u, kz_f32_to_u32(-srange));
+    fprintf(stderr, "[kz_ppu_patch] shadow_range live: 0x00B39BF0=+%.1fm (ok=%d), 0x00B39BC0=-%.1fm (ok=%d)\n",
+            srange, s_kz_shadow_pos_ok, srange, s_kz_shadow_neg_ok);
+    return 1;
+}
+
+static void kz_preload_overlay_kz_vars(void) {
+    const char* p = getenv("PS3_OVERLAY_INI");
+    if (!p || !p[0]) return;
+    FILE* f = fopen(p, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        char* s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '#' || *s == ';' || *s == '[' || !*s || *s == '\n' || *s == '\r') continue;
+        char* eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char* k = s; char* v = eq + 1;
+        for (char* e = eq - 1; e >= k && (*e == ' ' || *e == '\t'); e--) *e = 0;
+        while (*v == ' ' || *v == '\t') v++;
+        char* ve = v + strlen(v);
+        while (ve > v && (ve[-1] == '\n' || ve[-1] == '\r' || ve[-1] == ' ' || ve[-1] == '\t')) *--ve = 0;
+        if (!strcmp(k, "KZ_SHADOW_RANGE") || !strcmp(k, "KZ_CROWD_CAP") || !strcmp(k, "KZ_WANDERER_RADIUS") || !strcmp(k, "KZ_AUDIO_LITTLE") || !strcmp(k, "KZ_PROP_DIST") || !strcmp(k, "KZ_SIZE_CULL")) {
+            if (!getenv(k) && v[0]) {
+                setenv(k, v, 0);
+                fprintf(stderr, "[kz_ppu_patch] loaded from overlay.ini: %s=%s\n", k, v);
+            }
+        } else if ((!strcmp(k, "PS3RECOMP_VK_PIPE_ASYNC") || !strcmp(k, "KZ_TURNIP") || !strcmp(k, "KZ_TURNIP_TURBO")) && v[0]) {
+            const char* low4g_t = getenv("KZ_LOW_MEM_4GB");
+            if (low4g_t && low4g_t[0] == '1' && (!strcmp(k, "KZ_TURNIP") || !strcmp(k, "KZ_TURNIP_TURBO"))) {
+                setenv(k, "0", 1);
+                fprintf(stderr, "[kz_ppu_patch] 4GB Lite: forcing %s=0 (stock Vulkan)\n", k);
+            } else {
+                setenv(k, v, 1);
+                fprintf(stderr, "[kz_ppu_patch] loaded from overlay.ini: %s=%s\n", k, v);
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void kz_apply_ppu_draw_patches(void) {
+    if (!vm_base) return;
+    kz_preload_overlay_kz_vars();
+
+    /* 1. Shadow range: value-guard both +64.0f (0x00B39BF0) and -64.0f (0x00B39BC0) at boot. */
+    const uint32_t orig_pos = kz_vm_r32(0x00B39BF0u);
+    const uint32_t orig_neg = kz_vm_r32(0x00B39BC0u);
+    s_kz_shadow_pos_ok = (orig_pos == 0x42800000u) ? 1 : 0;
+    s_kz_shadow_neg_ok = (orig_neg == 0xC2800000u) ? 1 : 0;
+    if (!s_kz_shadow_pos_ok)
+        fprintf(stderr, "[kz_ppu_patch] shadow_range +64 skipped (0x00B39BF0=0x%08X != 0x42800000)\n", orig_pos);
+    if (!s_kz_shadow_neg_ok)
+        fprintf(stderr, "[kz_ppu_patch] shadow_caster -64 skipped (0x00B39BC0=0x%08X != 0xC2800000)\n", orig_neg);
+    if (s_kz_shadow_pos_ok || s_kz_shadow_neg_ok) {
+        ps3_setting_register("KZ_SHADOW_RANGE", kz_shadow_range_apply);
+        const char* se = getenv("KZ_SHADOW_RANGE");
+        kz_shadow_range_apply((se && se[0]) ? se : "32");
+    }
+
+    /* v42: live-switchable Audio mixer LITTLE-core offload (default On = 1). */
+    ps3_setting_register("KZ_AUDIO_LITTLE", [](const char* val) -> int {
+        int on = (val && val[0]) ? (atoi(val) != 0) : 0;
+        setenv("KZ_AUDIO_LITTLE", on ? "1" : "0", 1);
+        kz_perf_set_audio_little(on);
+        return 0;
+    });
+    { const char* ae = getenv("KZ_AUDIO_LITTLE");
+      kz_perf_set_audio_little((ae && ae[0]) ? (atoi(ae) != 0) : 0); }
+
+    /* v43: live-switchable sky-safe per-prop draw distance (default 55m). */
+    ps3_setting_register("KZ_PROP_DIST", kz_prop_dist_apply);
+    { const char* pe = getenv("KZ_PROP_DIST");
+      kz_prop_dist_apply((pe && pe[0]) ? pe : "55"); }
+    ps3_setting_register("KZ_SIZE_CULL", kz_size_cull_apply);
+    { const char* se = getenv("KZ_SIZE_CULL");
+      kz_size_cull_apply((se && se[0]) ? se : "1"); }
+
+    /* 2. v38/v39: WandererManager active/despawn sphere radius (sky-safe, ambient Wanderers only). */
+    const uint32_t orig32 = kz_vm_r32(0x00B49830u);
+    const uint32_t orig28 = kz_vm_r32(0x00B49828u);
+    s_kz_wrad_ok = (orig32 == 0x42000000u && orig28 == 0x41E00000u) ? 1 : 0;
+    if (s_kz_wrad_ok) {
+        const char* we = getenv("KZ_WANDERER_RADIUS");
+        const char* ce = getenv("KZ_CROWD_CAP");
+        int cap = (ce && ce[0]) ? atoi(ce) : 12;
+        if (cap < 0) cap = 0;
+        if (cap > 190) cap = 190;
+        float wrad = (we && we[0]) ? (float)atof(we) : kz_radius_for_crowd_cap((uint32_t)cap);
+        kz_write_wanderer_radius(wrad);
+    } else {
+        fprintf(stderr, "[kz_ppu_patch] wanderer_radius skipped (0x00B49830=0x%08X 0x00B49828=0x%08X)\n",
+                orig32, orig28);
+    }
+}
+
 static void present_guest_frame(void)
 {
     infamous2_gclock_frame();
@@ -243,16 +448,124 @@ extern "C" void ps3_host_quit(const char* why);
 extern "C" void cellGcm_fifo_kick_wait(unsigned ms);
 #ifdef PORT_PGO_GEN
 extern "C" int __llvm_profile_write_file(void);   /* compiler-rt profile runtime */
+extern "C" void __llvm_profile_set_filename(const char*);
 #endif
 /* The game module (slim split, 2026-11-14): the lifted code is a DLL / .so the engine binds at the
  * start of main (ps3emu/ps3_module.h); PGO training instruments the module, not the engine. */
 #include "ps3emu/ps3_module.h"
+
+extern "C" void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
+static void (*s_kz_orig_crowd_update)(ppu_context*) = nullptr;
+static uint32_t s_kz_crowd_cap = 12u;
+static uint32_t s_kz_crowd_last_logged_max = 0xFFFFFFFFu;
+static int s_kz_crowd_hook_armed = 0;
+static int s_kz_crowd_despawn_frames = 0;
+
+static void kz_write_wanderer_radius_raw(float r32, float r28) {
+    if (!vm_base || !s_kz_wrad_ok) return;
+    kz_vm_w32(0x00B49830u, kz_f32_to_u32(r32));
+    kz_vm_w32(0x00B49828u, kz_f32_to_u32(r28));
+}
+
+static int kz_crowd_cap_apply(const char* val) {
+    if (!s_kz_crowd_hook_armed) return 0;
+    int cap = (val && val[0]) ? atoi(val) : 12;
+    if (cap < 0) cap = 0;
+    if (cap > 190) cap = 190;
+    const uint32_t old_cap = __atomic_exchange_n(&s_kz_crowd_cap, (uint32_t)cap, __ATOMIC_ACQ_REL);
+    const uint32_t target_max = (cap >= 182) ? 190u : (uint32_t)(cap + 8);
+    if ((uint32_t)cap < old_cap && s_kz_wrad_ok) {
+        /* v40: Instant despawn pulse -- func_003BCFAC despawns ambient Wanderers beyond (g_wanderer_radius + 2.5m),
+         * with zero divisions on radius. Setting -2.4f yields a 0.1m sphere so excess already-spawned street NPCs
+         * cleanly despawn via the game's native path; kz_crowd_update_hook restores the preset radius once cur <= cap. */
+        kz_write_wanderer_radius_raw(-2.4f, -2.4f);
+        __atomic_store_n(&s_kz_crowd_despawn_frames, 20, __ATOMIC_RELEASE);
+        fprintf(stderr, "[kz_ppu_patch] WandererManager live cap=%d (max_wanderers=%u, despawn pulse armed)\n",
+                cap, target_max);
+    } else {
+        __atomic_store_n(&s_kz_crowd_despawn_frames, 0, __ATOMIC_RELEASE);
+        kz_write_wanderer_radius(kz_radius_for_crowd_cap((uint32_t)cap));
+        fprintf(stderr, "[kz_ppu_patch] WandererManager live cap=%d (max_wanderers=%u)\n", cap, target_max);
+    }
+    return 1;
+}
+
+/* v38/v39/v40: Verified WandererManager::update() hook (0x003C1FEC, vtable 0x102EF890 + 0x0C).
+ * - func_003C0D28 (ctor) sets this+0x1D8 = 0xBE (190, max_wanderers) and this+0x1DC = 0 (cur_wanderers).
+ * - func_003C29DC (spawner) computes avail = clamp(max_wanderers - cur_wanderers - 8, 0, 30).
+ * - func_003BDEF8 (allocator) spawns 0x520B "Wanderer" (0x1009BD78) street pedestrians only when cur < max.
+ * Setting this+0x1D8 to target_max supports live raising & lowering; despawn pulse clears excess NPCs immediately. */
+static void kz_crowd_update_hook(ppu_context* ctx) {
+    if (vm_base && ctx) {
+        const uint32_t this_ea = (uint32_t)ctx->gpr[3];
+        if (this_ea >= 0x00010000u && this_ea < 0xC0000000u && (this_ea & 3u) == 0u) {
+            const uint32_t vt = kz_vm_r32(this_ea);
+            if (vt == 0x102EF890u) {
+                const uint32_t cap = __atomic_load_n(&s_kz_crowd_cap, __ATOMIC_ACQUIRE);
+                const uint32_t target_max = (cap >= 182u) ? 190u : (cap + 8u);
+                const uint32_t orig_max = kz_vm_r32(this_ea + 0x1D8u);
+                if (orig_max != target_max && orig_max <= 256u) {
+                    const uint32_t cur = kz_vm_r32(this_ea + 0x1DCu);
+                    kz_vm_w32(this_ea + 0x1D8u, target_max);
+                    if (s_kz_crowd_last_logged_max != target_max) {
+                        s_kz_crowd_last_logged_max = target_max;
+                        fprintf(stderr, "[kz_ppu_patch] WandererManager updated: this=0x%08X max %u -> %u (cap=%u, cur=%u)\n",
+                                this_ea, orig_max, target_max, cap, cur);
+                    }
+                }
+                const int df = __atomic_load_n(&s_kz_crowd_despawn_frames, __ATOMIC_ACQUIRE);
+                if (__builtin_expect(df > 0, 0)) {
+                    const uint32_t cur = kz_vm_r32(this_ea + 0x1DCu);
+                    if (cur <= cap || df <= 1) {
+                        __atomic_store_n(&s_kz_crowd_despawn_frames, 0, __ATOMIC_RELEASE);
+                        const float wrad = kz_radius_for_crowd_cap(cap);
+                        kz_write_wanderer_radius(wrad);
+                        fprintf(stderr, "[kz_ppu_patch] WandererManager despawn pulse complete: cur=%u cap=%u -> radius=%.1fm\n",
+                                cur, cap, wrad);
+                    } else {
+                        __atomic_store_n(&s_kz_crowd_despawn_frames, df - 1, __ATOMIC_RELEASE);
+                    }
+                }
+            }
+        }
+    }
+    if (s_kz_orig_crowd_update) s_kz_orig_crowd_update(ctx);
+}
+
+static void kz_install_crowd_cap_hook(void) {
+    const char* ce = getenv("KZ_CROWD_CAP");
+    int cap = (ce && ce[0]) ? atoi(ce) : 12;
+    if (cap < 0) cap = 0;
+    if (cap > 190) cap = 190;
+    if (!function_table || !function_table_count) {
+        fprintf(stderr, "[kz_ppu_patch] crowd_cap skipped (no module function_table)\n");
+        return;
+    }
+    const uint64_t n = function_table_count;
+    for (uint64_t i = 0; i < n; i++) {
+        if (function_table[i].addr == 0x003C1FECULL && function_table[i].func) {
+            s_kz_orig_crowd_update = (void (*)(ppu_context*))function_table[i].func;
+            __atomic_store_n(&s_kz_crowd_cap, (uint32_t)cap, __ATOMIC_RELEASE);
+            ppu_register_function(0x003C1FECULL, kz_crowd_update_hook);
+            s_kz_crowd_hook_armed = 1;
+            ps3_setting_register("KZ_CROWD_CAP", kz_crowd_cap_apply);
+            const uint32_t target_max = (cap >= 182) ? 190u : (uint32_t)(cap + 8);
+            fprintf(stderr, "[kz_ppu_patch] WandererManager live hook armed: cap=%d (max_wanderers=%u, hook 0x003C1FEC)\n",
+                    cap, target_max);
+            return;
+        }
+    }
+    fprintf(stderr, "[kz_ppu_patch] crowd_cap skipped (0x003C1FEC not found in function_table)\n");
+}
 
 static DWORD WINAPI frame_clock(LPVOID)
 {
     /* PS3_QOS=1: this thread walks the FIFO, encodes the draws and presents --
      * half of every frame. It starts at QOS_CLASS_DEFAULT like any pthread. */
     infamous2_host_qos_self();
+#ifdef __ANDROID__
+    setpriority(PRIO_PROCESS, 0, -4);
+#endif
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "ps3recomp";
 
@@ -301,15 +614,13 @@ static DWORD WINAPI frame_clock(LPVOID)
          * (the SPU lighting label), re-check every 1 ms instead of every 4. */
         {   int us = ps3_toggle_get("PS3_FRAMECLOCK_US", clock_us_env);
             if (us <= 0) us = clock_us_env;
+            #ifdef __ANDROID__
+            { static int s_rn = 0; if (!s_rn) { s_rn = 1; pthread_setname_np(pthread_self(), "rsx_drain"); kz_perf_pin_render_core("rsx_drain"); } }
+#endif
             if (sema_fast_poll && cellGcm_drain_sema_blocked() && us > 1000) us = 1000;
-#ifdef _WIN32
-            /* The idle wait wakes early on a kick: a guest thread polling the
-             * ref register found no fence queued (cellGcm_ref_on_poll), so the
-             * guest waits on this thread -- walk the FIFO now instead of after
-             * the rest of a ~1-2 ms Sleep. inFAMOUS 2's main thread waits here
-             * for its frame-N-1 fence every frame. GCM_FIFO_KICK=0 = the old
-             * plain Sleep. */
-            cellGcm_fifo_kick_wait((unsigned)((us + 999) / 1000));
+#if defined(_WIN32) || defined(__ANDROID__)
+            /* Wake immediately on FIFO put/semaphore/flip instead of sleeping 1-4ms. */
+            { const uint64_t _w0 = ps3_ft_now(); cellGcm_fifo_kick_wait((unsigned)((us + 999) / 1000)); __atomic_add_fetch(&s_kz_kickw_ns, ps3_ft_now() - _w0, __ATOMIC_RELAXED); }
 #else
             usleep((useconds_t)us);
 #endif
@@ -336,12 +647,24 @@ static DWORD WINAPI frame_clock(LPVOID)
              * after the drain races the guest's next-frame writes and shows a
              * mixed one. */
             if (rsx_ok && cellGcm_take_flip_pending()) {
+                const uint64_t _p0 = ps3_ft_now();
                 present_guest_frame();
+                const uint64_t _p1 = ps3_ft_now();
+                __atomic_add_fetch(&s_kz_pres_ns, _p1 - _p0, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+                { static uint64_t s_adpf_last = 0;
+                  if (s_adpf_last && _p1 > s_adpf_last) kz_perf_report_frame_ns(_p1 - s_adpf_last);
+                  s_adpf_last = _p1; }
+#endif
             }
             /* Drain the FIFO every tick. This is what writes the RSX sync-fence
              * labels the game's per-frame logic blocks on, so it has to keep
              * advancing at 60 Hz even while present() throttles. */
-            if (rsx_ok) cellGcm_rsx_process_fifo();
+            if (rsx_ok) {
+                const uint64_t _d0 = ps3_ft_now();
+                cellGcm_rsx_process_fifo();
+                __atomic_add_fetch(&s_kz_drain_ns, ps3_ft_now() - _d0, __ATOMIC_RELAXED);
+            }
             if (vb_period_us) vb_next_us += vb_period_us; else
             next_tick += 16;             /* ~60 Hz */
             fired++;
@@ -354,9 +677,17 @@ static DWORD WINAPI frame_clock(LPVOID)
          * The real RSX writes them in microseconds. */
         if (rsx_ok) {
             if (cellGcm_take_flip_pending()) {
+                const uint64_t _p0 = ps3_ft_now();
                 present_guest_frame();
+                const uint64_t _p1 = ps3_ft_now();
+                __atomic_add_fetch(&s_kz_pres_ns, _p1 - _p0, __ATOMIC_RELAXED);
+#ifdef __ANDROID__
+                { static uint64_t s_adpf_last2 = 0;
+                  if (s_adpf_last2 && _p1 > s_adpf_last2) kz_perf_report_frame_ns(_p1 - s_adpf_last2);
+                  s_adpf_last2 = _p1; }
+#endif
             }
-            cellGcm_rsx_process_fifo();
+            { const uint64_t _d0 = ps3_ft_now(); cellGcm_rsx_process_fifo(); __atomic_add_fetch(&s_kz_drain_ns, ps3_ft_now() - _d0, __ATOMIC_RELAXED); }
 
             /* Window events at most every 4 ms, as before PS3_FRAMECLOCK_US:
              * a windowed pump is a dispatch_sync to the main thread, and this
@@ -380,8 +711,11 @@ static DWORD WINAPI frame_clock(LPVOID)
              * above re-showed the same frame on the next pass with no draws:
              * every frame was presented twice. Before the first flip present
              * freely, so the window is not blank during boot. */
-            if (cellGcm_take_flip_pending())
+            if (cellGcm_take_flip_pending()) {
+                const uint64_t _p0 = ps3_ft_now();
                 present_guest_frame();
+                __atomic_add_fetch(&s_kz_pres_ns, ps3_ft_now() - _p0, __ATOMIC_RELAXED);
+            }
             else if (cellGcm_flip_request_count() == 0)
                 rsx_backend_present();
         }
@@ -483,6 +817,19 @@ static bool alloc_guest_vm(void)
      * offset is valid and no OOB guard is needed. */
     vm_base = guest_vm_map_flat((size_t)VM_SIZE);
     ppu_vm_size = 0;
+#if defined(MADV_HUGEPAGE)
+    const char* low4g = getenv("KZ_LOW_MEM_4GB");
+    if (vm_base && !(low4g && low4g[0] == '1')) {
+        /* Hint 2 MB THP on dense, non-wtrack PPU regions (skip null guard 0x0 and RSX IO >= 0x48400000). */
+        int r_data = madvise(vm_base + 0x00200000u, 0x00E00000u, MADV_HUGEPAGE);
+        int r_heap = madvise(vm_base + 0x40600000u, 0x07C00000u, MADV_HUGEPAGE);
+        fprintf(stderr, "[kz-perf] madvise(MADV_HUGEPAGE): data=%s heap=%s\n",
+                r_data == 0 ? "ok" : "unsupported",
+                r_heap == 0 ? "ok" : "unsupported");
+    } else if (vm_base) {
+        fprintf(stderr, "[kz-perf] 4GB Lite mode: skipping MADV_HUGEPAGE to keep 4KB RSS minimal\n");
+    }
+#endif
 #endif
     ps3_module_sync();   /* the game module's copy of vm_base */
     return vm_base != nullptr;
@@ -677,6 +1024,8 @@ extern "C" void infamous2_edge_watch_install(void);  /* edge_watch.c (PS3_EDGE_W
 #include <SDL2/SDL_main.h>
 #include <android/log.h>
 #include <dlfcn.h>
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <pthread.h>
@@ -976,6 +1325,78 @@ static void android_install_crash_handler(void)
     }
 }
 
+
+static void and_mkdir_p(const char* path)
+{
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char* p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+static int and_dir_is_writable(const char* dir)
+{
+    and_mkdir_p(dir);
+    char probe[1024];
+    snprintf(probe, sizeof probe, "%s/.kz_write_probe", dir);
+    int fd = open(probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    close(fd);
+    unlink(probe);
+    return 1;
+}
+
+static void and_copy_file_no_overwrite(const char* src_path, const char* dst_path)
+{
+    struct stat st;
+    if (stat(dst_path, &st) == 0) return; /* never overwrite existing persistent file */
+    int in_fd = open(src_path, O_RDONLY);
+    if (in_fd < 0) return;
+    int out_fd = open(dst_path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (out_fd < 0) { close(in_fd); return; }
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(in_fd, buf, sizeof buf)) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t)(n - off));
+            if (w <= 0) { close(in_fd); close(out_fd); unlink(dst_path); return; }
+            off += w;
+        }
+    }
+    close(in_fd);
+    close(out_fd);
+}
+
+static void and_copy_tree_no_overwrite(const char* src_dir, const char* dst_dir, int depth)
+{
+    if (depth > 12) return;
+    DIR* d = opendir(src_dir);
+    if (!d) return;
+    and_mkdir_p(dst_dir);
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        char sp[1024], dp[1024];
+        snprintf(sp, sizeof sp, "%s/%s", src_dir, e->d_name);
+        snprintf(dp, sizeof dp, "%s/%s", dst_dir, e->d_name);
+        struct stat st;
+        if (lstat(sp, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            and_copy_tree_no_overwrite(sp, dp, depth + 1);
+        } else if (S_ISREG(st.st_mode)) {
+            and_copy_file_no_overwrite(sp, dp);
+        }
+    }
+    closedir(d);
+}
+
 static void android_setup_env_and_logs(int* argc, char*** argv)
 {
 #ifdef M_DECAY_TIME
@@ -984,6 +1405,46 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     auto set_default = [](const char* k, const char* v) {
         if (!getenv(k) || !getenv(k)[0]) setenv(k, v, 1);
     };
+    const char* orig_workdir = getenv("KZ_ANDROID_WORK_DIR");
+    const char* persist_root = "/sdcard/Kenzan";
+    int using_persist = 0;
+    if (and_dir_is_writable(persist_root)) {
+        using_persist = 1;
+        and_mkdir_p("/sdcard/Kenzan/gamedata/dev_hdd0/home/00000001/savedata");
+        and_mkdir_p("/sdcard/Kenzan/gamedata/dev_hdd0/game");
+        and_mkdir_p("/sdcard/Kenzan/gamedata/trophies");
+        and_mkdir_p("/sdcard/Kenzan/mods");
+        and_mkdir_p("/sdcard/Kenzan/shader_cache");
+
+        /* Migrate any existing saves/configs from app-private Android/data into /sdcard/Kenzan
+         * without overwriting files that already exist in /sdcard/Kenzan. */
+        if (orig_workdir && orig_workdir[0] && strcmp(orig_workdir, persist_root) != 0) {
+            char old_gd[1024], old_f[1024], new_f[1024];
+            snprintf(old_gd, sizeof old_gd, "%s/gamedata", orig_workdir);
+            and_copy_tree_no_overwrite(old_gd, "/sdcard/Kenzan/gamedata", 0);
+            static const char* cfgs[] = { "kenzan.ini", "overlay.ini", "input.toml" };
+            for (const char* c : cfgs) {
+                snprintf(old_f, sizeof old_f, "%s/%s", orig_workdir, c);
+                snprintf(new_f, sizeof new_f, "%s/%s", persist_root, c);
+                and_copy_file_no_overwrite(old_f, new_f);
+            }
+        }
+
+        setenv("KZ_ANDROID_WORK_DIR", persist_root, 1);
+        setenv("PS3_GAMEDATA_ROOT", "/sdcard/Kenzan/gamedata", 1);
+        setenv("PS3_HDD0_ROOT", "/sdcard/Kenzan/gamedata/dev_hdd0", 1);
+        setenv("PS3_LOOSE_MODS_DIR", "/sdcard/Kenzan/mods", 1);
+        setenv("KZ_INI", "/sdcard/Kenzan/kenzan.ini", 1);
+        setenv("PS3_OVERLAY_INI", "/sdcard/Kenzan/overlay.ini", 1);
+        setenv("PS3_INPUT_MAP", "/sdcard/Kenzan/input.toml", 1);
+        setenv("PS3RECOMP_SPIRV_CACHE", "/sdcard/Kenzan/shader_cache", 1);
+        setenv("PS3RECOMP_VK_SHADER_CACHE", "/sdcard/Kenzan/shader_cache", 1);
+
+        struct stat vfs_st;
+        if (stat("/sdcard/Kenzan/PS3_GAME/USRDIR", &vfs_st) == 0 && S_ISDIR(vfs_st.st_mode)) {
+            setenv("PS3_VFS_ROOT", persist_root, 1);
+        }
+    }
     const char* workdir = getenv("KZ_ANDROID_WORK_DIR");
     if (workdir && workdir[0]) {
         chdir(workdir);
@@ -1003,7 +1464,12 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("GCM_SEMA_ACQUIRE_MS", "50");
     set_default("GCM_NO_TITLE_RECYCLE", "1");
     set_default("KZ_FLIPSEMA", "1");
-    set_default("KZ_VSYNC", "1");
+    set_default("KZ_VSYNC", "0");
+    setenv("PS3RECOMP_RSX_SPLIT", "0", 1);
+    setenv("PS3_RSX_SPLIT", "0", 1);
+    setenv("PS3_USLEEP_SPIN_US", "15", 1);
+    setenv("PS3RECOMP_VK_TQ_WAKE_KB", "64", 1);
+    set_default("PS3_POLLTOP", "0");
     set_default("PS3_RUMBLE", "0");
     set_default("PS3RECOMP_SHADOW_RES", "1");
     set_default("PS3RECOMP_VP_PRECISE", "0");
@@ -1017,22 +1483,85 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
     set_default("PS3RECOMP_AA", "off");
     set_default("PS3RECOMP_UPSCALE", "bilinear");
     set_default("PS3RECOMP_SHARPEN", "0");
-    set_default("PS3RECOMP_WTRACK", "0");
-    set_default("PS3RECOMP_VK_FIF", "1");
-    set_default("PS3RECOMP_VK_STAGE_MB", "8");
-    set_default("PS3RECOMP_VK_TEXSUB_MB", "64");
-    set_default("PS3RECOMP_ENG_TEXCACHE_MB", "48");
-    set_default("PS3RECOMP_ENG_TEXCACHE", "768");
+    set_default("PS3RECOMP_ANISO", "4");
+    setenv("KZ_TURNIP", "0", 1);
+    set_default("KZ_TURNIP_TURBO", "0");
+    /* v22 S23 Vulkan/RSX tuning: BARBATCH auto-selects (1 on Turnip, 0 on stock Qualcomm for UBWC safety) */
+    setenv("PS3RECOMP_WTRACK", "1", 1);
+    setenv("PS3RECOMP_VK_FIF", "2", 1);
+    setenv("PS3RECOMP_VK_STAGE_MB", "48", 1);
+    set_default("PS3RECOMP_VK_TEXSUB_MB", "96");
+    set_default("PS3RECOMP_ENG_TEXCACHE_MB", "128");
+    set_default("PS3RECOMP_ENG_TEXCACHE", "1536");
     set_default("PS3RECOMP_VRAM_PRESSURE", "1");
-    set_default("PS3RECOMP_VRAM_BUDGET_MB", "280");
+    set_default("PS3RECOMP_VRAM_BUDGET_MB", "1536");
     set_default("PS3RECOMP_VRAM_LOG", "15");
-    set_default("PS3RECOMP_VK_DEAD_IMG", "64");
-    set_default("PS3RECOMP_VK_PIPE_COLD_SYNC", "0");
-    set_default("PS3RECOMP_VK_PIPE_ASYNC", "1");
-    set_default("PS3RECOMP_VK_PIPE_HOLD_MS", "0");
-    set_default("PS3RECOMP_VK_PIPE_THREADS", "1");
-    set_default("PS3RECOMP_VK_PIPE_PREWARM", "0");
-    set_default("PS3RECOMP_VK_PIPE_RECIPES", "0");
+    set_default("PS3RECOMP_VK_DEAD_IMG", "256");
+    set_default("PS3RECOMP_VK_BT", "1");
+    /* v43d: Safe async pipeline compile — 1 nice=10 worker offloads cold 60-154ms compiles while
+     * SKIP_BLEND=0 + SKIP_STENCIL=0 + WAIT_US=4000 prevent v18b's blended/G-buffer flicker.
+     * PREWARM=0 + RECIPES=0 keep all live pipelines inside Android's 1280/big_mem LRU trimmer. */
+    setenv("PS3RECOMP_VK_PIPE_COLD_SYNC", "0", 1);
+    setenv("PS3RECOMP_VK_PIPE_ASYNC", "1", 1);
+    setenv("PS3RECOMP_VK_PIPE_SKIP_BLEND", "0", 1);
+    setenv("PS3RECOMP_VK_PIPE_SKIP_STENCIL", "0", 1);
+    setenv("PS3RECOMP_VK_PIPE_WAIT_US", "12000", 1);
+    setenv("PS3RECOMP_VK_PIPE_HOLD_MS", "0", 1);
+    setenv("PS3RECOMP_VK_PIPE_THREADS", "1", 1);
+    setenv("PS3RECOMP_VK_PIPE_PREWARM", "0", 1);
+    setenv("PS3RECOMP_VK_PIPE_RECIPES", "0", 1);
+    auto clamp_max_int = [](const char* k, int max_v) {
+        const char* cur = getenv(k);
+        if (cur && cur[0]) {
+            int v = atoi(cur);
+            if (v > max_v) {
+                char buf[32];
+                snprintf(buf, sizeof buf, "%d", max_v);
+                setenv(k, buf, 1);
+            }
+        }
+    };
+    /* Clamp oversized launcher defaults to keep RSS/KGSL well below Android LMK threshold. */
+    clamp_max_int("PS3RECOMP_ENG_TEXCACHE_MB", 128);
+    clamp_max_int("PS3RECOMP_VK_TEXSUB_MB", 128);
+    clamp_max_int("PS3RECOMP_ENG_TEXCACHE", 1536);
+    clamp_max_int("PS3RECOMP_VRAM_BUDGET_MB", 1536);
+    clamp_max_int("PS3RECOMP_VK_STAGE_MB", 48);
+    auto clamp_min_int = [](const char* k, int min_v) {
+        const char* cur = getenv(k);
+        if (cur && cur[0]) {
+            int v = atoi(cur);
+            if (v < min_v) {
+                char buf[32];
+                snprintf(buf, sizeof buf, "%d", min_v);
+                setenv(k, buf, 1);
+            }
+        }
+    };
+    const char* low4g_m = getenv("KZ_LOW_MEM_4GB");
+    if (low4g_m && low4g_m[0] == '1') {
+        setenv("KZ_TURNIP", "0", 1);
+        setenv("PS3RECOMP_VK_STAGE_MB", "24", 1);
+        clamp_max_int("PS3RECOMP_ENG_TEXCACHE_MB", 80);
+        clamp_max_int("PS3RECOMP_VK_TEXSUB_MB", 80);
+        clamp_max_int("PS3RECOMP_ENG_TEXCACHE", 1024);
+        clamp_max_int("PS3RECOMP_VRAM_BUDGET_MB", 512);
+        clamp_max_int("PS3RECOMP_VK_DEAD_IMG", 128);
+        fprintf(stderr, "[kz-mem] 4GB Lite budgets active: vram<=512MB tex<=80MB stage=24MB dead_img<=128 turnip=0\n");
+    } else {
+        clamp_min_int("PS3RECOMP_VK_DEAD_IMG", 256);
+        clamp_min_int("PS3RECOMP_VRAM_BUDGET_MB", 1024);
+    }
+    /* v24: complete flips immediately on present (saves ~8 ms/frame vblank stall in Gion)
+     * and fast-poll semaphore acquires; use light 150 us GCM spin to avoid 1 ms tick lag. */
+    set_default("GCM_FLIP_IMMEDIATE", "1");
+    set_default("GCM_SEMA_FASTPOLL", "1");
+    setenv("PS3_SPU_SPIN_US", "0", 1);
+    setenv("PS3RECOMP_GCM_SPIN_US", "150", 1);
+    setenv("PS3RECOMP_VK_TQ_SPIN_US", "0", 1);
+    /* Run all later-registered atexit handlers (limits/cache save), then exit cleanly
+     * before C++ static mutex destructors race against live PPU/SPU/RSX threads. */
+    atexit([]() { fflush(NULL); _exit(0); });
 
     const char* logdir = getenv("KZ_ANDROID_LOG_DIR");
     if (logdir && logdir[0]) {
@@ -1046,6 +1575,10 @@ static void android_setup_env_and_logs(int* argc, char*** argv)
         static char out_buf[4096], err_buf[4096];
         setvbuf(stdout, out_buf, _IOLBF, sizeof out_buf);
         setvbuf(stderr, err_buf, _IOLBF, sizeof err_buf);
+        fprintf(stderr, "[kz-storage] mode=%s gamedata=%s vfs=%s\n",
+                using_persist ? "persistent(/sdcard/Kenzan)" : "app-private(grant All-Files Access to persist)",
+                getenv("PS3_GAMEDATA_ROOT") ? getenv("PS3_GAMEDATA_ROOT") : "(null)",
+                getenv("PS3_VFS_ROOT") ? getenv("PS3_VFS_ROOT") : "(null)");
     }
 
     static char eboot_buf[1024];
@@ -1139,6 +1672,7 @@ int main(int argc, char** argv)
     }
     infamous2_apply_patches(argv[1]);   /* community patches from the player's RPCS3 patch.yml */
     infamous2_apply_aspect(argv[1]);    /* PS3_ASPECT: the cameras' aspect ratio, hor+ */
+    kz_apply_ppu_draw_patches();
 
     derive_vfs_root(argv[1]);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
@@ -1165,6 +1699,7 @@ int main(int argc, char** argv)
     }
 
     ppu_recomp_register();   /* lifted function table -> address map */
+    kz_install_crowd_cap_hook(); /* v38: verified WandererManager cap (this+0x1D8) */
     ps3_load_prx_modules();  /* this game's lifted system PRX, if it has any */
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     ppu_sysprx_register();   /* boot-critical CRT */
@@ -1179,7 +1714,35 @@ int main(int argc, char** argv)
      * end in a kill, which skips the profile runtime's atexit writer. PS3_PGO_DUMP_AT=<s>[,<s>...]:
      * write the counters at those times (each write replaces the file). */
 #ifndef PORT_PGO_GEN
+#ifdef __ANDROID__
+    if (ps3_module_current() && ps3_module_current()->profile_dump) {
+        static char pgo_path[256];
+        time_t now_t = time(NULL);
+        struct tm tm_buf;
+        if (localtime_r(&now_t, &tm_buf)) {
+            snprintf(pgo_path, sizeof(pgo_path),
+                     "/sdcard/Kenzan/kenzan_pgo_%04d%02d%02d_%02d%02d%02d.profraw",
+                     tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                     tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+        } else {
+            snprintf(pgo_path, sizeof(pgo_path),
+                     "/sdcard/Kenzan/kenzan_pgo_%ld.profraw", (long)now_t);
+        }
+        if (ps3_module_current()->profile_path)
+            ps3_module_current()->profile_path(pgo_path);
+        setenv("LLVM_PROFILE_FILE", pgo_path, 0);
+        setenv("PS3_PGO_DUMP_AT", "45,90,135,180,240,300,360,420,480,540,600,660,720,780,840,900,1020,1140,1260,1380,1500,1620,1740,1800", 0);
+        fprintf(stderr, "[pgo] Android multi-area auto-dump enabled -> %s (45s..1800s)\n", pgo_path);
+    }
+#endif
     if (getenv("PS3_PGO_DUMP_AT") && ps3_module_current() && ps3_module_current()->profile_dump)
+#else
+#ifdef __ANDROID__
+    __llvm_profile_set_filename("/sdcard/Kenzan/libmain_pgo.profraw");
+    setenv("LLVM_PROFILE_FILE", "/sdcard/Kenzan/libmain_pgo.profraw", 1);
+    setenv("PS3_PGO_DUMP_AT", "45,90,135,180,240,300", 0);
+    fprintf(stderr, "[pgo] libmain Android auto-dump enabled -> /sdcard/Kenzan/libmain_pgo.profraw at 45,90,135,180,240,300s\n");
+#endif
 #endif
     { static auto pgo_dump = [](LPVOID) -> DWORD {
           const char* e = getenv("PS3_PGO_DUMP_AT");
@@ -1199,6 +1762,9 @@ int main(int argc, char** argv)
           return 0; };
       if (getenv("PS3_PGO_DUMP_AT")) CreateThread(NULL, 0, pgo_dump, NULL, 0, NULL); }
     ps3_module_sync();   /* (again, before any lifted code runs) the module's copies of the engine's pointers */
+    #ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "ppu_main");
+#endif
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);
 
@@ -1248,10 +1814,12 @@ int main(int argc, char** argv)
         auto body = [](void* a) -> void* {
             and_boot_args* b = (and_boot_args*)a;
             and_install_altstack(s_and_guest_altstack, sizeof s_and_guest_altstack);
+            pthread_setname_np(pthread_self(), "ppu_main");
+            kz_perf_pin_prime_core("ppu_main");
             b->rc = ppu_run(b->entry, STACK_TOP);
             return nullptr;
         };
-        static const size_t kTryStacks[] = { 64u << 20, 32u << 20, 16u << 20 };
+        static const size_t kTryStacks[] = { 16u << 20, 8u << 20 };
         pthread_t th;
         bool spawned = false;
         for (size_t st : kTryStacks) {
@@ -1283,5 +1851,11 @@ int main(int argc, char** argv)
      * instead, so hand back the status the guest published if it published
      * one. Returning a hardcoded 0 would report success for a run that never
      * got anywhere. */
-    return g_sys_process_exit_called ? (int)g_sys_process_exit_code : 0;
+    int exit_rc = g_sys_process_exit_called ? (int)g_sys_process_exit_code : 0;
+#ifdef __ANDROID__
+    fflush(stdout);
+    fflush(stderr);
+    _exit(exit_rc);
+#endif
+    return exit_rc;
 }

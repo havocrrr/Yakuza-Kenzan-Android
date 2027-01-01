@@ -721,6 +721,11 @@ static void* vk_pa_worker(void* arg)
 #endif
 {
     (void)arg;
+#ifdef __ANDROID__
+    pthread_setname_np(pthread_self(), "vk_pipe_async");
+    setpriority(PRIO_PROCESS, 0, 10);
+    { extern void kz_perf_pin_little_core(const char*); kz_perf_pin_little_core("vk_pipe_async"); }
+#endif
     u32* spv = (u32*)malloc((size_t)VK_SPV_WORDS * 4u);
     char log[2048];
     int prio = 1;                                         /* 1 below normal, 0 normal */

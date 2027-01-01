@@ -11,6 +11,7 @@ extern "C" uint8_t* vm_base;
 #ifndef _WIN32
 #include <pthread.h>
 #include <unistd.h>
+#include <dirent.h>
 #endif
 
 /* The game's own PRX modules load through the engine's PRX loader: pxd_shader_ps3.ppu.sprx is
@@ -623,12 +624,21 @@ struct rsx_vk_android_stats {
     unsigned dsets, dead_img, dead_fb, dead_vb;
     unsigned scalar_fp, scalar_vp, scalar_regs;
     unsigned pipes_live, pipes_big, pipes_evicted;
-    unsigned long long presents, gpu_wait_ns, flush_wait_ns, acq_wait_ns;
+    unsigned long long presents, gpu_wait_ns, flush_wait_ns, acq_wait_ns, tq_wait_ns;
     unsigned long long vc_hit, vc_new, ic_hit, pair_hit, fd_fast, vc_hashed_kb, ic_hashed_kb;
     unsigned spv_opt_n;
     unsigned long long spv_opt_in_kb, spv_opt_out_kb;
 };
 extern "C" void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out);
+extern "C" unsigned long long kz_android_drain_ns(void);
+extern "C" unsigned long long kz_android_pres_ns(void);
+extern "C" unsigned long long kz_android_kickw_ns(void);
+extern "C" unsigned long long rsx_vk_tq_busy_ns(void);
+extern "C" void spu_kz_atomic_read(unsigned long long*, unsigned long long*, unsigned long long*, unsigned long long*);
+extern "C" void spu_kz_ib_read(unsigned long long*, unsigned long long*, unsigned long long*, unsigned long long*);
+extern "C" void spu_kz_snapshot_pcs(char* out, size_t cap);
+extern "C" void spu_interp_perf_read(unsigned long long* steps, unsigned long long* ns, unsigned long long* entries);
+extern "C" unsigned long long rsx_wt_fault_count(void);
 
 static void kz_android_purge_heap(int aggressive)
 {
@@ -788,7 +798,17 @@ static void kz_android_log_mem(unsigned elapsed, const char* tag, const kz_memin
     {
         static unsigned s_prev_elapsed;
         static int s_perf_inited;
-        static unsigned long long s_p_pres, s_p_gpu, s_p_fl, s_p_acq, s_p_dr, s_p_fln;
+        const unsigned long long cur_drn = kz_android_drain_ns();
+        const unsigned long long cur_prs = kz_android_pres_ns();
+        const unsigned long long cur_kw = kz_android_kickw_ns();
+        const unsigned long long cur_tqb = rsx_vk_tq_busy_ns();
+        struct timespec _cpu_ts = { 0, 0 };
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &_cpu_ts);
+        const unsigned long long cur_cpu = (unsigned long long)_cpu_ts.tv_sec * 1000000000ull + (unsigned long long)_cpu_ts.tv_nsec;
+        unsigned long long cur_spu_st = 0, cur_spu_ns = 0, cur_spu_en = 0;
+        spu_interp_perf_read(&cur_spu_st, &cur_spu_ns, &cur_spu_en);
+        const unsigned long long cur_wtf = rsx_wt_fault_count();
+        static unsigned long long s_p_pres, s_p_gpu, s_p_fl, s_p_acq, s_p_tq, s_p_drn, s_p_prs, s_p_kw, s_p_tqb, s_p_cpu, s_p_spus, s_p_spun, s_p_wtf, s_p_dr, s_p_fln;
         static unsigned long long s_p_vch, s_p_vcn, s_p_ich, s_p_prh, s_p_fd, s_p_vhk, s_p_ihk;
         if (s_perf_inited && elapsed > s_prev_elapsed) {
             const double dt_s = (double)(elapsed - s_prev_elapsed);
@@ -800,21 +820,129 @@ static void kz_android_log_mem(unsigned elapsed, const char* tag, const kz_memin
             const double gpu_ms = dpr ? ((double)(vk.gpu_wait_ns - s_p_gpu) / 1e6 / (double)dpr) : 0.0;
             const double fl_ms = dpr ? ((double)(vk.flush_wait_ns - s_p_fl) / 1e6 / (double)dpr) : 0.0;
             const double acq_ms = dpr ? ((double)(vk.acq_wait_ns - s_p_acq) / 1e6 / (double)dpr) : 0.0;
+            const double tq_ms = dpr ? ((double)(vk.tq_wait_ns - s_p_tq) / 1e6 / (double)dpr) : 0.0;
+            const double drn_ms = dpr ? ((double)(cur_drn - s_p_drn) / 1e6 / (double)dpr) : 0.0;
+            const double prs_ms = dpr ? ((double)(cur_prs - s_p_prs) / 1e6 / (double)dpr) : 0.0;
+            const double kw_ms = dpr ? ((double)(cur_kw - s_p_kw) / 1e6 / (double)dpr) : 0.0;
+            const double tqb_ms = dpr ? ((double)(cur_tqb - s_p_tqb) / 1e6 / (double)dpr) : 0.0;
+            const double cpu_ms = dpr ? ((double)(cur_cpu - s_p_cpu) / 1e6 / (double)dpr) : 0.0;
+            const double spui_ms = dpr ? ((double)(cur_spu_ns - s_p_spun) / 1e6 / (double)dpr) : 0.0;
+            const unsigned long long spui_k = dpr ? ((cur_spu_st - s_p_spus) / 1000ull / dpr) : 0ull;
             const double dr_fr = dpr ? ((double)ddr / (double)dpr) : 0.0;
             const double fl_fr = dpr ? ((double)dfln / (double)dpr) : 0.0;
             fprintf(stderr,
-                    "[kzperf] %us fr=%llu(%.1ffps) ms/fr=%.1f gpu=%.1f fl=%.1f acq=%.1f "
+                    "[kzperf] %us fr=%llu(%.1ffps) ms/fr=%.1f gpu=%.1f fl=%.1f acq=%.1f tq=%.1f drn=%.1f prs=%.1f rsxW=%.1f tqB=%.1f cpu=%.1f spuI=%.1f(%lluk) wtF=%llu "
                     "dr/fr=%.0f fl/fr=%.2f vcH=%llu(+%llu) icH=%llu prH=%llu fd=%llu "
                     "hKB=%llu+%llu spv=%u(%llu->%lluKB)\n",
-                    elapsed, dpr, fps, ms_fr, gpu_ms, fl_ms, acq_ms, dr_fr, fl_fr,
+                    elapsed, dpr, fps, ms_fr, gpu_ms, fl_ms, acq_ms, tq_ms, drn_ms, prs_ms, kw_ms, tqb_ms, cpu_ms, spui_ms, spui_k, cur_wtf - s_p_wtf,
+                    dr_fr, fl_fr,
                     vk.vc_hit - s_p_vch, vk.vc_new - s_p_vcn,
                     vk.ic_hit - s_p_ich, vk.pair_hit - s_p_prh, vk.fd_fast - s_p_fd,
                     vk.vc_hashed_kb - s_p_vhk, vk.ic_hashed_kb - s_p_ihk,
                     vk.spv_opt_n, vk.spv_opt_in_kb, vk.spv_opt_out_kb);
+            /* Per-thread CPU breakdown via /proc/self/task/<tid>/stat (sampled every 10s). */
+            {
+                struct ThrPrev { int tid; unsigned long long ut; unsigned long long st; };
+                static ThrPrev s_prev_thr[128];
+                static int s_prev_n = 0;
+                struct ThrCur { int tid; unsigned long long ut; unsigned long long st; unsigned long long dut; unsigned long long dst; unsigned long long dticks; char comm[20]; };
+                ThrCur cur[128];
+                int ncur = 0;
+                const long hz = sysconf(_SC_CLK_TCK);
+                DIR* td = opendir("/proc/self/task");
+                if (td && hz > 0) {
+                    struct dirent* de;
+                    while ((de = readdir(td)) != nullptr && ncur < 128) {
+                        int tid = atoi(de->d_name);
+                        if (tid <= 0) continue;
+                        char path[64], buf[512];
+                        snprintf(path, sizeof path, "/proc/self/task/%d/stat", tid);
+                        FILE* sf = fopen(path, "r");
+                        if (!sf) continue;
+                        size_t nr = fread(buf, 1, sizeof(buf) - 1, sf);
+                        fclose(sf);
+                        buf[nr] = 0;
+                        char* lp = strchr(buf, '(');
+                        char* rp = strrchr(buf, ')');
+                        if (!lp || !rp || rp <= lp) continue;
+                        size_t clen = (size_t)(rp - lp - 1);
+                        if (clen >= sizeof(cur[ncur].comm)) clen = sizeof(cur[ncur].comm) - 1;
+                        memcpy(cur[ncur].comm, lp + 1, clen);
+                        cur[ncur].comm[clen] = 0;
+                        unsigned long long ut = 0, st = 0;
+                        int matched = sscanf(rp + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st);
+                        if (matched != 2) continue;
+                        unsigned long long put = 0, pst = 0;
+                        for (int i = 0; i < s_prev_n; i++) {
+                            if (s_prev_thr[i].tid == tid) { put = s_prev_thr[i].ut; pst = s_prev_thr[i].st; break; }
+                        }
+                        unsigned long long dut = (ut >= put) ? (ut - put) : 0;
+                        unsigned long long dst = (st >= pst) ? (st - pst) : 0;
+                        cur[ncur].tid = tid;
+                        cur[ncur].ut = ut;
+                        cur[ncur].st = st;
+                        cur[ncur].dut = dut;
+                        cur[ncur].dst = dst;
+                        cur[ncur].dticks = dut + dst;
+                        ncur++;
+                    }
+                    closedir(td);
+                    for (int i = 0; i < ncur; i++) {
+                        s_prev_thr[i].tid = cur[i].tid;
+                        s_prev_thr[i].ut = cur[i].ut;
+                        s_prev_thr[i].st = cur[i].st;
+                    }
+                    s_prev_n = ncur;
+                    for (int i = 1; i < ncur; i++) {
+                        ThrCur key = cur[i];
+                        int j = i - 1;
+                        while (j >= 0 && cur[j].dticks < key.dticks) { cur[j + 1] = cur[j]; j--; }
+                        cur[j + 1] = key;
+                    }
+                    char line[448];
+                    int pos = snprintf(line, sizeof line, "[kzcpu] %us top:", elapsed);
+                    int shown = 0;
+                    for (int i = 0; i < ncur && shown < 8 && pos < (int)sizeof(line) - 48; i++) {
+                        if (cur[i].dticks == 0) break;
+                        double ms_f = dpr ? ((double)cur[i].dticks * 1000.0 / (double)hz / (double)dpr) : 0.0;
+                        double pct = (double)cur[i].dticks * 100.0 / ((double)hz * dt_s);
+                        double spct = cur[i].dticks ? ((double)cur[i].dst * 100.0 / (double)cur[i].dticks) : 0.0;
+                        if (spct >= 5.0)
+                            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " %s=%.0fms(%.0f%%,s%.0f%%)", cur[i].comm, ms_f, pct, spct);
+                        else
+                            pos += snprintf(line + pos, sizeof(line) - (size_t)pos, " %s=%.0fms(%.0f%%)", cur[i].comm, ms_f, pct);
+                        shown++;
+                    }
+                    unsigned long long cur_llar = 0, cur_pok = 0, cur_pfail = 0, cur_dma = 0;
+                    spu_kz_atomic_read(&cur_llar, &cur_pok, &cur_pfail, &cur_dma);
+                    static unsigned long long s_p_llar, s_p_pok, s_p_pfail, s_p_dma;
+                    unsigned long long d_llar = cur_llar - s_p_llar, d_pok = cur_pok - s_p_pok, d_pfail = cur_pfail - s_p_pfail, d_dma = cur_dma - s_p_dma;
+                    s_p_llar = cur_llar; s_p_pok = cur_pok; s_p_pfail = cur_pfail; s_p_dma = cur_dma;
+                    unsigned long long cur_ibf = 0, cur_ibm = 0, cur_ibs = 0, cur_ibc = 0;
+                    spu_kz_ib_read(&cur_ibf, &cur_ibm, &cur_ibs, &cur_ibc);
+                    static unsigned long long s_p_ibf, s_p_ibm, s_p_ibs, s_p_ibc;
+                    unsigned long long d_ibf = cur_ibf - s_p_ibf, d_ibm = cur_ibm - s_p_ibm, d_ibs = cur_ibs - s_p_ibs, d_ibc = cur_ibc - s_p_ibc;
+                    s_p_ibf = cur_ibf; s_p_ibm = cur_ibm; s_p_ibs = cur_ibs; s_p_ibc = cur_ibc;
+                    char spu_pcs[256];
+                    spu_kz_snapshot_pcs(spu_pcs, sizeof spu_pcs);
+                    fprintf(stderr, "%s | llar=%.1fk/fr pllc=%.1fk(f=%.1fk) dma=%.1fk/fr | ib=%.1fk/%.1fk/%.1fk(c=%.1fk) | spu: %s\n",
+                            line,
+                            dpr ? (double)d_llar / 1000.0 / (double)dpr : 0.0,
+                            dpr ? (double)d_pok / 1000.0 / (double)dpr : 0.0,
+                            dpr ? (double)d_pfail / 1000.0 / (double)dpr : 0.0,
+                            dpr ? (double)d_dma / 1000.0 / (double)dpr : 0.0,
+                            dpr ? (double)d_ibf / 1000.0 / (double)dpr : 0.0,
+                            dpr ? (double)d_ibm / 1000.0 / (double)dpr : 0.0,
+                            dpr ? (double)d_ibs / 1000.0 / (double)dpr : 0.0,
+                            dpr ? (double)d_ibc / 1000.0 / (double)dpr : 0.0,
+                            spu_pcs);
+                }
+            }
         }
         s_perf_inited = 1;
         s_prev_elapsed = elapsed;
         s_p_pres = vk.presents; s_p_gpu = vk.gpu_wait_ns; s_p_fl = vk.flush_wait_ns; s_p_acq = vk.acq_wait_ns;
+        s_p_tq = vk.tq_wait_ns; s_p_drn = cur_drn; s_p_prs = cur_prs; s_p_kw = cur_kw; s_p_tqb = cur_tqb; s_p_cpu = cur_cpu; s_p_spus = cur_spu_st; s_p_spun = cur_spu_ns; s_p_wtf = cur_wtf;
         s_p_dr = vk.draws; s_p_fln = vk.flushes;
         s_p_vch = vk.vc_hit; s_p_vcn = vk.vc_new; s_p_ich = vk.ic_hit; s_p_prh = vk.pair_hit;
         s_p_fd = vk.fd_fast; s_p_vhk = vk.vc_hashed_kb; s_p_ihk = vk.ic_hashed_kb;

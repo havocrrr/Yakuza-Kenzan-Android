@@ -373,4 +373,7 @@ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) { VMX_ARGS_PREP
 #ifdef __cplusplus
 }
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON) && defined(PPU_VMX_NEON)
+#include "ppu_vmx_neon.h"
+#endif
 #endif /* PPU_VMX_H */

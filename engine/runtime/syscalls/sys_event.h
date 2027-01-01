@@ -159,6 +159,12 @@ int sys_event_queue_push_by_id(uint32_t queue_id,
                                uint64_t source, uint64_t data1,
                                uint64_t data2,  uint64_t data3);
 
+/* Coalescing push for periodic hardware ticks (e.g. cellAudio notify):
+ * if the queue is already full, silently skip without triggering overflow logs. */
+int sys_event_queue_push_by_id_coalesce(uint32_t queue_id,
+                                        uint64_t source, uint64_t data1,
+                                        uint64_t data2,  uint64_t data3);
+
 /* Resolve an event queue by its ipc_key; returns queue_id (1-based) or 0. */
 uint32_t sys_event_find_queue_by_key(uint64_t key);
 

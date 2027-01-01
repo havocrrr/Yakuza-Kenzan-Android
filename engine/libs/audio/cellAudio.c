@@ -30,6 +30,9 @@
 extern int      sys_event_queue_push_by_id(uint32_t queue_id,
                                             uint64_t source, uint64_t data1,
                                             uint64_t data2,  uint64_t data3);
+extern int      sys_event_queue_push_by_id_coalesce(uint32_t queue_id,
+                                                    uint64_t source, uint64_t data1,
+                                                    uint64_t data2,  uint64_t data3);
 extern uint32_t sys_event_find_queue_by_key(uint64_t key);
 extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 
@@ -750,8 +753,8 @@ static void audio_notify_event_queues(void)
         if (!s_notify_queues[i].in_use) continue;
         uint32_t qid = sys_event_find_queue_by_key(s_notify_queues[i].key);
         if (qid)
-            sys_event_queue_push_by_id(qid, s_notify_queues[i].key,
-                                       0 /*CELL_AUDIO_EVENT_MIX*/, 0, 0);
+            sys_event_queue_push_by_id_coalesce(qid, s_notify_queues[i].key,
+                                                0 /*CELL_AUDIO_EVENT_MIX*/, 0, 0);
     }
 }
 
@@ -884,10 +887,20 @@ static void* audio_mix_thread_func(void* arg)
         unsigned long long el_us = (unsigned long long)(now.tv_sec - t0.tv_sec) * 1000000ull
                                  + (unsigned long long)((now.tv_nsec - t0.tv_nsec) / 1000);
         unsigned long long ahead_us = mixed * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull;
+        const unsigned long long blk_us = CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull;
         if (audio_backend_queued_samples() >= CELL_AUDIO_BLOCK_SAMPLES * 4 ||
-            ahead_us > el_us + 4ull * CELL_AUDIO_BLOCK_SAMPLES * 1000000ull / 48000ull) {
-            usleep(1000);
+            ahead_us > el_us + blk_us) {
+            unsigned long long wait_us = (ahead_us > el_us + blk_us) ? (ahead_us - el_us - blk_us) : 2000ull;
+            if (wait_us > 4000ull) wait_us = 4000ull;
+            if (wait_us < 500ull) wait_us = 500ull;
+            usleep((useconds_t)wait_us);
             continue;
+        }
+        /* More than 50 ms behind after a frame hitch: re-anchor instead of burst-mixing
+         * and overflowing the guest's 2-event audio notify queue. */
+        if (el_us > ahead_us + 50000ull) {
+            t0 = now;
+            mixed = 0;
         }
         mixed++;
         audio_mix_one_block();

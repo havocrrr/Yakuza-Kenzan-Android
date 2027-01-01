@@ -46,6 +46,9 @@
 #if !defined(_WIN32) || defined(PS3RECOMP_RSX_VULKAN)   /* Windows: opt-in build */
 
 #define VK_NO_PROTOTYPES
+#ifdef __ANDROID__
+#define VK_USE_PLATFORM_ANDROID_KHR
+#endif
 #include <vulkan/vulkan.h>
 
 #include "rsx_vulkan_backend.h"
@@ -75,6 +78,12 @@
  * opens the optional window. Same include style as those two. */
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_vulkan.h>
+#ifdef __ANDROID__
+#include <SDL2/SDL_syswm.h>
+#ifdef PS3RECOMP_HAVE_ADRENOTOOLS
+#include <adrenotools/driver.h>
+#endif
+#endif
 
 #include <dlfcn.h>
 #include <stddef.h>
@@ -87,6 +96,9 @@
 #ifndef _WIN32
 #include <sys/stat.h>       /* mkdir, stat */
 #include <unistd.h>         /* getpid */
+#ifdef __ANDROID__
+#include <sys/resource.h>   /* setpriority */
+#endif
 #include <pthread.h>        /* the background pipeline-cache save */
 #include <sched.h>
 #ifdef __ANDROID__
@@ -621,7 +633,7 @@ static VkImageAspectFlags s_vk_ds_aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
  * that brings in hundreds of textures evicts as many. PS3RECOMP_VK_DEAD_IMG=<n>
  * (16..1024) runs with fewer (256 = the old size). */
 #ifdef __ANDROID__
-#define VK_BATCH_DEAD_IMG 64u
+#define VK_BATCH_DEAD_IMG 256u
 #else
 #define VK_BATCH_DEAD_IMG 1024u
 #endif
@@ -763,12 +775,83 @@ static unsigned long long vk_vram_dl_mb(void);
 /* ---------------------------------------------------------------------------
  * Loading
  * -------------------------------------------------------------------------*/
+#ifdef __ANDROID__
+static int vk_android_create_surface(SDL_Window* win, VkInstance inst, VkSurfaceKHR* out)
+{
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (!SDL_GetWindowWMInfo(win, &wm) || !wm.info.android.window) {
+        VK_LOG("vk_android_create_surface: SDL_GetWindowWMInfo failed (%s)\n", SDL_GetError());
+        return 0;
+    }
+    PFN_vkCreateAndroidSurfaceKHR pCreate =
+        (PFN_vkCreateAndroidSurfaceKHR)pvkGetInstanceProcAddr(inst, "vkCreateAndroidSurfaceKHR");
+    if (!pCreate) {
+        VK_LOG("vk_android_create_surface: vkCreateAndroidSurfaceKHR missing\n");
+        return 0;
+    }
+    VkAndroidSurfaceCreateInfoKHR sci = {
+        .sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR,
+        .pNext = NULL,
+        .flags = 0,
+        .window = wm.info.android.window,
+    };
+    VkResult r = pCreate(inst, &sci, NULL, out);
+    if (r != VK_SUCCESS) {
+        VK_LOG("vkCreateAndroidSurfaceKHR failed (VkResult %d)\n", (int)r);
+        return 0;
+    }
+    return 1;
+}
+#endif
+
 static int vk_load_library(void)
 {
 #ifdef _WIN32
     static const char* names[] = { "vulkan-1.dll" };   /* the system Vulkan loader */
 #else
     static const char* names[] = { "libvulkan.so.1", "libvulkan.so" };
+#endif
+#if defined(__ANDROID__) && defined(PS3RECOMP_HAVE_ADRENOTOOLS)
+    {
+        const char* want_turnip = getenv("KZ_TURNIP");
+        if (!want_turnip || want_turnip[0] != '0') {
+            Dl_info dli;
+            if (dladdr((const void*)vk_load_library, &dli) && dli.dli_fname && dli.dli_fname[0]) {
+                char hook_dir[512];
+                snprintf(hook_dir, sizeof hook_dir, "%s", dli.dli_fname);
+                char* slash = strrchr(hook_dir, '/');
+                if (slash) {
+                    slash[1] = '\0'; /* trailing slash required by libadrenotools */
+                    char drv_path[640];
+                    snprintf(drv_path, sizeof drv_path, "%slibvulkan_freedreno.so", hook_dir);
+                    if (access(drv_path, R_OK) == 0) {
+                        void* h = adrenotools_open_libvulkan(
+                            RTLD_NOW | RTLD_LOCAL,
+                            ADRENOTOOLS_DRIVER_CUSTOM,
+                            NULL,
+                            hook_dir,
+                            hook_dir,
+                            "libvulkan_freedreno.so",
+                            NULL,
+                            NULL);
+                        if (h && dlsym(h, "vkGetInstanceProcAddr")) {
+                            s_vk.lib = h;
+                            const char* turbo = getenv("KZ_TURNIP_TURBO");
+                            int turbo_on = (turbo && turbo[0] == '1') ? 1 : 0;
+                            if (turbo_on) adrenotools_set_turbo(true);
+                            VK_LOG("adrenotools: loaded Mesa Turnip (libvulkan_freedreno.so) from %s (turbo=%s)\n",
+                                   hook_dir, turbo_on ? "on" : "off");
+                        } else {
+                            VK_LOG("adrenotools: Turnip open failed (dir=%s), falling back to stock libvulkan.so\n", hook_dir);
+                        }
+                    } else {
+                        VK_LOG("adrenotools: %s not found, using stock libvulkan.so\n", drv_path);
+                    }
+                }
+            }
+        }
+    }
 #endif
     for (size_t i = 0; i < sizeof names / sizeof names[0] && !s_vk.lib; i++)
         s_vk.lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
@@ -1630,7 +1713,10 @@ static int vk_bb_on(void)
             VkPhysicalDeviceProperties p;
             memset(&p, 0, sizeof p);
             if (s_vk.phys) pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
-            v = p.vendorID != 0x1002u;
+            /* v22: Turnip (Mesa Freedreno) reports "Turnip" in deviceName and supports BARBATCH=1 cleanly;
+             * stock Qualcomm proprietary driver keeps BARBATCH=0 for UBWC safety. */
+            int is_turnip = (strstr(p.deviceName, "Turnip") != NULL);
+            v = (p.vendorID != 0x1002u) && (p.vendorID != 0x5143u || is_turnip);
         }
         s_bb_on = v;
         fprintf(stderr, "[RSX vulkan] barriers the GPU does not need left out: %s (PS3_RSX_BARBATCH)\n", v ? "on" : "off");
@@ -1640,7 +1726,7 @@ static int vk_bb_on(void)
 /* nothing recorded by this thread on the current command buffer since its last full barrier */
 static inline int vk_bb_not_worker(void)
 {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     return !t_tq_worker;   /* the recording worker's own direct recording (the present) keeps every barrier */
 #else
     return 1;
@@ -1959,7 +2045,7 @@ static void vk_cb_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
  * a = KB written (0: unchanged or failed), b = 0 periodic, 1 idle, 2 shutdown.
  * -------------------------------------------------------------------------*/
 #ifdef __ANDROID__
-#define VK_SC_VERSION      "ps3recomp-vk-spirv-5"   /* 5: SPIRV-Tools-opt + Android fast VP mul/dot/safe-RCP */
+#define VK_SC_VERSION      "ps3recomp-vk-spirv-7"   /* 7: VPConst as dynamic SSBO on Android (eliminates Adreno 740 24MB/pipe scratch spill) */
 #define VK_SC_PC_FMT       4u
 #else
 #define VK_SC_VERSION      "ps3recomp-vk-spirv-2"   /* bump: the translation changed (2: one binding per unit) */
@@ -2389,6 +2475,12 @@ static char* vk_hlsl_unarray(const char* hlsl)
         "    [unroll] for (int _j=0;_j<16;_j++) o[_j]=float4(0,0,0,1);\n";
     static const char vp_cc_decl[] =
         "    float4 cc[2]; cc[0] = (float4)0; cc[1] = (float4)0;\n";
+    static const char vp_const_decl[] =
+        "cbuffer VPConst : register(b0) {\n"
+        "    float4 vp_c[512];\n"
+        "    float4 vp_posscale;\n"
+        "    float4 vp_posoffset;\n"
+        "};\n";
     if (!hlsl) return NULL;
     const int has_tex = strstr(hlsl, tdecl) != NULL || strstr(hlsl, sdecl) != NULL;
     const char* fp_at = strstr(hlsl, fp_decl);
@@ -2403,12 +2495,15 @@ static char* vk_hlsl_unarray(const char* hlsl)
     else { vro_at = strstr(hlsl, vp_ron_decl); vro_len = vro_at ? sizeof vp_ron_decl - 1 : 0; }
     const char* vcc_at = strstr(hlsl, vp_cc_decl);
     const size_t vcc_len = vcc_at ? sizeof vp_cc_decl - 1 : 0;
+    const char* vpc_at = strstr(hlsl, vp_const_decl);
+    const size_t vpc_len = vpc_at ? sizeof vp_const_decl - 1 : 0;
 
     int do_fp = fp_at != NULL;
     int do_vv = vv_at != NULL;
     int do_vro = vro_at != NULL;
     int do_vcc = vcc_at != NULL;
-    if (!has_tex && !do_fp && !do_vv && !do_vro && !do_vcc) return NULL;
+    const int do_vpc = vpc_at != NULL;
+    if (!has_tex && !do_fp && !do_vv && !do_vro && !do_vcc && !do_vpc) return NULL;
 
     u64 fp_rmask = 0, fp_hmask = 0;
     u32 vp_rmask = 0, vp_omask = 0, vp_owrite_mask = 0, vp_vread_mask = 0, vp_ccmask = 0;
@@ -2465,7 +2560,10 @@ static char* vk_hlsl_unarray(const char* hlsl)
             q++;
         }
     }
-    if (!has_tex && !do_fp && !do_vv && !do_vro && !do_vcc) return NULL;
+    if (!has_tex && !do_fp && !do_vv && !do_vro && !do_vcc && !do_vpc) return NULL;
+    const int fp_hp = do_fp && !strstr(hlsl, "asuint") && !strstr(hlsl, "asfloat") &&
+                      !strstr(hlsl, "_rsx_pk") && !strstr(hlsl, "_rsx_up") &&
+                      !strstr(hlsl, "SV_Depth") && !strstr(hlsl, "rsx_shadow_compare");
     const int reuse_v = (do_fp || do_vro) && strstr(hlsl, "{ float4 _v = ") != NULL;
     const int reuse_a = do_vro && strstr(hlsl, "{ int4 _a = ") != NULL;
     const int reuse_p = do_fp && strstr(hlsl, "      float4 _p = ") != NULL;
@@ -2490,24 +2588,37 @@ static char* vk_hlsl_unarray(const char* hlsl)
             }
             q += sizeof sdecl - 1; continue;
         }
+        if (do_vpc && q == vpc_at) {
+            o += (size_t)sprintf(out + o,
+                "[[vk::binding(0, 0)]]\n"
+                "StructuredBuffer<float4> vp_c;\n"
+                "#define vp_posscale (vp_c[512])\n"
+                "#define vp_posoffset (vp_c[513])\n");
+            q += vpc_len; continue;
+        }
         if (do_fp && fp_at && q == fp_at) {
+            const char* ft = fp_hp ? "min16float4" : "float4";
             for (u32 i = 0; i < 48u; i++) if (fp_rmask & (1ull << i)) {
                 if (o + 128u >= cap) { free(out); return NULL; }
-                o += (size_t)sprintf(out + o, "    float4 _kr%u = (float4)0;\n", i);
+                o += (size_t)sprintf(out + o, "    %s _kr%u = (%s)0;\n", ft, i, ft);
             }
             for (u32 i = 0; i < 48u; i++) if (fp_hmask & (1ull << i)) {
                 if (o + 128u >= cap) { free(out); return NULL; }
-                o += (size_t)sprintf(out + o, "    float4 _kh%u = (float4)0;\n", i);
+                o += (size_t)sprintf(out + o, "    min16float4 _kh%u = (min16float4)0;\n", i);
             }
             if (reuse_v) {
                 if (o + 128u >= cap) { free(out); return NULL; }
-                o += (size_t)sprintf(out + o, "    float4 _v = (float4)0;\n");
+                o += (size_t)sprintf(out + o, "    %s _v = (%s)0;\n", ft, ft);
             }
             if (reuse_p) {
                 if (o + 128u >= cap) { free(out); return NULL; }
-                o += (size_t)sprintf(out + o, "    float4 _p = (float4)0;\n");
+                o += (size_t)sprintf(out + o, "    min16float4 _p = (min16float4)0;\n");
             }
             q += fp_len; continue;
+        }
+        if (fp_hp && !strncmp(q, "    float4 cc0 = (float4)0; float4 cc1 = (float4)0;\n", 52)) {
+            o += (size_t)sprintf(out + o, "    min16float4 cc0 = (min16float4)0; min16float4 cc1 = (min16float4)0;\n");
+            q += 52; continue;
         }
         if (do_vv && vv_at && q == vv_at) {
             for (u32 i = 0; i < 16u; i++) if (vp_vread_mask & (1u << i)) {
@@ -2543,6 +2654,10 @@ static char* vk_hlsl_unarray(const char* hlsl)
             }
             q += vcc_len; continue;
         }
+        if (fp_hp && reuse_v && !strncmp(q, "{ float4 _v = (float4)(", 23)) {
+            o += (size_t)sprintf(out + o, "{ _v = (min16float4)(");
+            q += 23; continue;
+        }
         if (reuse_v && !strncmp(q, "{ float4 _v = ", 14)) {
             o += (size_t)sprintf(out + o, "{ _v = ");
             q += 14; continue;
@@ -2550,6 +2665,10 @@ static char* vk_hlsl_unarray(const char* hlsl)
         if (reuse_a && !strncmp(q, "{ int4 _a = ", 12)) {
             o += (size_t)sprintf(out + o, "{ _a = ");
             q += 12; continue;
+        }
+        if (fp_hp && reuse_p && !strncmp(q, "      float4 _p = (float4)(", 27)) {
+            o += (size_t)sprintf(out + o, "      _p = (min16float4)(");
+            q += 27; continue;
         }
         if (reuse_p && !strncmp(q, "      float4 _p = ", 18)) {
             o += (size_t)sprintf(out + o, "      _p = ");
@@ -3677,6 +3796,13 @@ static int vk_ensure_vertex_buffer(VkDeviceSize bytes)
 #define VK_HLSL_BYTES    (256u * 1024u)
 #define VK_SPV_WORDS     (256u * 1024u)
 #define VK_VPCONST_BYTES ((RSX_MAX_VERTEX_CONSTANTS + 2u) * 16u)
+#ifdef __ANDROID__
+#define VK_VPCONST_DESC_TYPE VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+#define VK_VPCONST_BUF_USAGE (VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+#else
+#define VK_VPCONST_DESC_TYPE VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+#define VK_VPCONST_BUF_USAGE VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+#endif
 #define VK_GUEST_ATTRS   16u
 #define VK_GUEST_FLOATS  (VK_GUEST_ATTRS * 4u)   /* per vertex */
 
@@ -3946,6 +4072,10 @@ static int vk_guest_init(void)
     pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
     s_g.max_ubo_range = p.limits.maxUniformBufferRange;
     VkDeviceSize align = p.limits.minUniformBufferOffsetAlignment;
+#ifdef __ANDROID__
+    if (p.limits.minStorageBufferOffsetAlignment > align)
+        align = p.limits.minStorageBufferOffsetAlignment;
+#endif
     if (align == 0) align = 256;
     s_g.ps_off = (VK_VPCONST_BYTES + align - 1u) / align * align;
     if (VK_VPCONST_BYTES > s_g.max_ubo_range) {
@@ -3968,7 +4098,7 @@ static int vk_guest_init(void)
         /* dynamic: the offsets of a draw's constant window are given at bind
          * time, so one set serves every draw with the same textures and
          * samplers (vk_eng_batch_set) */
-        { RSX_SPIRV_VPCONST_BINDING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, NULL },
+        { RSX_SPIRV_VPCONST_BINDING, VK_VPCONST_DESC_TYPE, 1, both, NULL },
         { RSX_SPIRV_PSCONST_BINDING, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, both, NULL },
     };
     for (u32 u = 0; u < VK_EU_TEX; u++) {
@@ -3984,6 +4114,16 @@ static int vk_guest_init(void)
         .bindingCount = 2 + 2 * VK_EU_TEX, .pBindings = b };
     VK_CHECK(pvkCreateDescriptorSetLayout(s_vk.device, &lci, NULL, &s_g.set_layout),
              "vkCreateDescriptorSetLayout(guest)");
+#ifdef __ANDROID__
+    VkDescriptorPoolSize ps[4] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 1 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_EU_TEX },
+        { VK_DESCRIPTOR_TYPE_SAMPLER, VK_EU_TEX },
+    };
+    VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                       .maxSets = 1, .poolSizeCount = 4, .pPoolSizes = ps };
+#else
     VkDescriptorPoolSize ps[3] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_EU_TEX },
@@ -3991,6 +4131,7 @@ static int vk_guest_init(void)
     };
     VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                        .maxSets = 1, .poolSizeCount = 3, .pPoolSizes = ps };
+#endif
     VK_CHECK(pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_g.pool),
              "vkCreateDescriptorPool(guest)");
     VkDescriptorSetAllocateInfo dai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -4003,7 +4144,7 @@ static int vk_guest_init(void)
              "vkCreatePipelineLayout(guest)");
     if (vk_create_host_buffer(&s_g.ubo,
                               s_g.ps_off + (RSX_FP_MAX_INLINE_CONSTANTS + 1u) * 16u,
-                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) || !s_g.ubo.coherent) {
+                              VK_VPCONST_BUF_USAGE) || !s_g.ubo.coherent) {
         VK_LOG("guest programs: no host-coherent uniform memory\n");
         return -1;
     }
@@ -4117,7 +4258,7 @@ static int vk_guest_draw(const rsx_state* st, u32 prim, u32 first, u32 count)
     VkWriteDescriptorSet w[4] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_g.set,
           .dstBinding = RSX_SPIRV_VPCONST_BINDING, .descriptorCount = 1,
-          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &bi[0] },
+          .descriptorType = VK_VPCONST_DESC_TYPE, .pBufferInfo = &bi[0] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s_g.set,
           .dstBinding = RSX_SPIRV_PSCONST_BINDING, .descriptorCount = 1,
           .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &bi[1] },
@@ -4400,6 +4541,12 @@ static void vk_window_open_locked(const char* title)
       if (!ka || ka[0] != '0')
           SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED); }
 #endif
+#ifdef __ANDROID__
+    unsigned n = 2;
+    s_vk.inst_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
+    s_vk.inst_exts[1] = VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;
+    s_vk.inst_ext_count = n;
+#else
     unsigned n = 0;
     if (!SDL_Vulkan_GetInstanceExtensions(s_vk.window, &n, NULL) || n == 0 || n > 16 ||
         !SDL_Vulkan_GetInstanceExtensions(s_vk.window, &n, s_vk.inst_exts)) {
@@ -4409,6 +4556,7 @@ static void vk_window_open_locked(const char* title)
         return;
     }
     s_vk.inst_ext_count = n;
+#endif
     const char* hold = getenv("PS3RECOMP_VK_HOLD");
     s_vk.hold_seconds = hold ? atof(hold) : 0.0;
     VK_LOG("window: SDL video driver '%s', %u surface extension(s)\n",
@@ -4776,7 +4924,7 @@ static int vk_create_swapchain(void)
     if (!ext.width || !ext.height) return VK_SC_NO_AREA;   /* minimized: see s_sc_minimized */
 
 #ifdef __ANDROID__
-    u32 count = caps.minImageCount;
+    u32 count = caps.minImageCount < 3u ? 3u : caps.minImageCount;
 #else
     u32 count = caps.minImageCount + 1;
 #endif
@@ -4885,7 +5033,11 @@ static void vk_surface_lost(void)
         return;
     }
     ps3_sdl_init_lock();
+#ifdef __ANDROID__
+    const int ok = vk_android_create_surface(s_vk.window, s_vk.instance, &s_vk.surface);
+#else
     const int ok = SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface);
+#endif
     ps3_sdl_init_unlock();
     if (!ok) {
         if (!s_sc_minimized)
@@ -5365,7 +5517,11 @@ static void vk_trim_memory_check(void)
 #ifdef __ANDROID__
     if (lvl < 10) {
         long ev_dvsz_kb = 0;
-        const unsigned ev_pipes = vk_eng_evict_idle_pipelines(0, 384u, &ev_dvsz_kb);
+        const int low4g = (getenv("KZ_LOW_MEM_4GB") && getenv("KZ_LOW_MEM_4GB")[0] == '1');
+        const u32 cur_big = __atomic_load_n(&s_vk_big_pipes, __ATOMIC_RELAXED);
+        const u32 pipe_cap = low4g ? (cur_big ? 384u : 512u) : (cur_big ? 1280u : 2048u);
+        const unsigned ev_pipes = vk_eng_evict_idle_pipelines(0, pipe_cap, &ev_dvsz_kb);
+        if (low4g && ev_pipes) vk_android_purge_heap();
         if (ev_pipes)
             fprintf(stderr, "[kzmem] trim(level=%d): evicted %u idle pipes (live=%u big=%u dVsz=%+ldkB)\n",
                     lvl, ev_pipes,
@@ -5380,11 +5536,20 @@ static void vk_trim_memory_check(void)
     vk_batch_flush();
     vk_fif_wait_other();
     unsigned dt = 0, dv = 0, di = 0;
+#ifdef __ANDROID__
+    /* On Android, KGSL pipeline bloat triggers onTrimMemory even when the GPU
+     * texture/buffer heap is well below budget; only nuke tex/VB/IB when the
+     * heap itself is actually large (>= 512 MB), otherwise evict pipelines only. */
+    const int low4g_t2 = (getenv("KZ_LOW_MEM_4GB") && getenv("KZ_LOW_MEM_4GB")[0] == '1');
+    if (lvl >= 15 && vk_vram_dl_mb() >= (low4g_t2 ? 360ull : 700ull)) {
+        rsx_draw_engine_trim_memory(1, &dt, &dv, &di);
+        vk_batch_flush();
+    }
+    long ev_dvsz_kb = 0;
+    const unsigned ev_pipes = vk_eng_evict_idle_pipelines(lvl >= 15, lvl >= 15 ? 160u : 320u, &ev_dvsz_kb);
+#else
     rsx_draw_engine_trim_memory(lvl >= 15, &dt, &dv, &di);
     vk_batch_flush();
-#ifdef __ANDROID__
-    long ev_dvsz_kb = 0;
-    const unsigned ev_pipes = vk_eng_evict_idle_pipelines(lvl >= 15, lvl >= 15 ? 160u : 384u, &ev_dvsz_kb);
 #endif
     const u32 np = s_imgpool_n;
     for (u32 k = 0; k < s_imgpool_n; k++) vk_destroy_image_real(&s_imgpool[k]);
@@ -5409,13 +5574,26 @@ static void vk_present_window(void)
     vk_vram_frame();                            /* (lowend) PS3RECOMP_VRAM_LOG */
 #ifdef __ANDROID__
     s_vk_frame_seq++;
-    static u32 s_last_auto_evict_frame = 0;
+    static u64 s_last_auto_evict_ns = 0;
+    static u64 s_last_low4g_purge_ns = 0;
+    static int s_low4g_cached = -1;
+    if (s_low4g_cached < 0) {
+        const char* e = getenv("KZ_LOW_MEM_4GB");
+        s_low4g_cached = (e && e[0] == '1') ? 1 : 0;
+    }
+    const u64 now_ev_ns = ps3_ft_now();
     const u32 big_p = __atomic_load_n(&s_vk_big_pipes, __ATOMIC_RELAXED);
     const u32 live_p = __atomic_load_n(&s_vk_live_pipes, __ATOMIC_RELAXED);
-    if ((big_p > 32u && s_vk_frame_seq - s_last_auto_evict_frame >= 120u) ||
-        (live_p > 512u && s_vk_frame_seq - s_last_auto_evict_frame >= 300u)) {
-        s_last_auto_evict_frame = s_vk_frame_seq;
+    const u32 big_lim = s_low4g_cached ? 12u : 24u;
+    const u32 live_lim = s_low4g_cached ? (big_p ? 384u : 512u) : (big_p ? 512u : 2048u);
+    if ((big_p > big_lim && now_ev_ns - s_last_auto_evict_ns >= 5000000000ull) ||
+        (live_p > live_lim && now_ev_ns - s_last_auto_evict_ns >= (s_low4g_cached ? 5000000000ull : 10000000000ull))) {
+        s_last_auto_evict_ns = now_ev_ns;
         rsx_vulkan_request_trim_memory(5);
+    }
+    if (s_low4g_cached && now_ev_ns - s_last_low4g_purge_ns >= 30000000000ull) {
+        s_last_low4g_purge_ns = now_ev_ns;
+        vk_android_purge_heap();
     }
 #endif
     vk_trim_memory_check();
@@ -7308,6 +7486,7 @@ typedef struct vk_eng_pipe {
     u32                 pa_prev, pa_next;
 #ifdef __ANDROID__
     u32                 last_frame;
+    u64                 last_ns;
     u8                  big_mem;
 #endif
 } vk_eng_pipe;
@@ -7316,6 +7495,7 @@ typedef struct vk_eng_pipe {
 static void vk_android_note_pipe_created(vk_eng_pipe* P, VkPipeline p)
 {
     if (!p) return;
+    P->last_ns = ps3_ft_now();
     __atomic_add_fetch(&s_vk_live_pipes, 1u, __ATOMIC_RELAXED);
     if (s_vk_last_pipe_dvsz >= 4096) {
         if (!__atomic_exchange_n(&P->big_mem, 1u, __ATOMIC_ACQ_REL))
@@ -7381,6 +7561,8 @@ static struct {
 #define VK_ENG_SAMP_CACHE 1024  /* [postfx] room for samplers of a live anisotropy change; (rsx5) was 256 */
 static struct { u64 key; VkSampler s; } s_esamp[VK_ENG_SAMP_CACHE];
 static u32 s_esamp_count;
+#define VK_ENG_SAMP_HT 256u
+static u16 s_esamp_ht[VK_ENG_SAMP_HT]; /* index+1 into s_esamp (0 = empty) */
 
 static void vk_eng_drop_framebuffers(void)
 {
@@ -8192,9 +8374,12 @@ static unsigned vk_eng_evict_idle_pipelines(int aggressive, u32 max_live, long* 
     if (out_dvsz_kb) *out_dvsz_kb = 0;
     if (!s_vk.device) return 0;
     const u32 now_f = s_vk_frame_seq;
-    const u32 big_age = aggressive ? 15u : 60u;
-    const u32 norm_age = aggressive ? 30u : 180u;
-    u32 live_total = 0;
+    const u64 now_ns = ps3_ft_now();
+    const u32 big_age = aggressive ? 8u : 120u;
+    const u64 big_idle_ns = aggressive ? 3000000000ull : 5000000000ull;
+    const u32 max_big_live = aggressive ? 16u : 24u;
+    const u32 norm_age = aggressive ? 45u : 600u;
+    u32 live_total = 0, big_live = 0;
     int has_big_cand = 0, has_norm_cand = 0;
     for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) {
         vk_eng_pipe* P = &s_epipe[i];
@@ -8208,12 +8393,15 @@ static unsigned vk_eng_evict_idle_pipelines(int aggressive, u32 max_live, long* 
         }
         if (!pv) continue;
         live_total += pv;
+        const int is_big = __atomic_load_n(&P->big_mem, __ATOMIC_ACQUIRE) != 0;
+        if (is_big) big_live++;
         if (__atomic_load_n(&P->pa_job, __ATOMIC_ACQUIRE) != 0) continue;
         const u32 idle = (now_f >= P->last_frame) ? (now_f - P->last_frame) : 0u;
-        if (__atomic_load_n(&P->big_mem, __ATOMIC_ACQUIRE) && idle >= big_age) has_big_cand = 1;
+        const u64 idle_ns = (now_ns >= P->last_ns) ? (now_ns - P->last_ns) : 0ull;
+        if (is_big && (idle >= big_age || (idle >= 1u && idle_ns >= big_idle_ns))) has_big_cand = 1;
         if (idle >= norm_age) has_norm_cand = 1;
     }
-    if (!has_big_cand && !(live_total > max_live && has_norm_cand))
+    if (!has_big_cand && big_live <= max_big_live && !(live_total > max_live && has_norm_cand))
         return 0;
     long vsz0 = 0, rss0 = 0;
     vk_android_statm_kb(&vsz0, &rss0);
@@ -8223,15 +8411,39 @@ static unsigned vk_eng_evict_idle_pipelines(int aggressive, u32 max_live, long* 
     s_vk_bind_epoch++;
     unsigned evicted = 0;
     u32 live_left = live_total;
+    u32 big_left = big_live;
     for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) {
         vk_eng_pipe* P = &s_epipe[i];
         if (!P->used || !__atomic_load_n(&P->big_mem, __ATOMIC_ACQUIRE)) continue;
         if (__atomic_load_n(&P->pa_job, __ATOMIC_ACQUIRE) != 0) continue;
         const u32 idle = (now_f >= P->last_frame) ? (now_f - P->last_frame) : 0u;
-        if (idle < big_age) continue;
+        const u64 idle_ns = (now_ns >= P->last_ns) ? (now_ns - P->last_ns) : 0ull;
+        if (idle < big_age && !(idle >= 1u && idle_ns >= big_idle_ns)) continue;
         const u32 ev = vk_eng_evict_one_pipe(P);
         evicted += ev;
         live_left = (live_left > ev) ? (live_left - ev) : 0u;
+        if (ev && big_left > 0) big_left--;
+    }
+    /* Hard cap live big_mem pipelines (stock Adreno protection) by evicting oldest LRU. */
+    while (big_left > max_big_live) {
+        vk_eng_pipe* best = NULL;
+        u64 best_ns = ~0ull;
+        for (u32 i = 0; i < VK_ENG_MAX_PIPE; i++) {
+            vk_eng_pipe* P = &s_epipe[i];
+            if (!P->used || !__atomic_load_n(&P->big_mem, __ATOMIC_ACQUIRE)) continue;
+            if (__atomic_load_n(&P->pa_job, __ATOMIC_ACQUIRE) != 0) continue;
+            if (P->last_frame >= now_f) continue; /* keep pipelines active on the current frame */
+            if (P->last_ns <= best_ns) {
+                best_ns = P->last_ns;
+                best = P;
+            }
+        }
+        if (!best) break;
+        const u32 ev = vk_eng_evict_one_pipe(best);
+        if (!ev) break;
+        evicted += ev;
+        live_left = (live_left > ev) ? (live_left - ev) : 0u;
+        if (big_left > 0) big_left--;
     }
     while (live_left > max_live) {
         vk_eng_pipe* best = NULL;
@@ -8303,6 +8515,7 @@ static void vk_eng2_shutdown(void* user)
     memset(&s_e2, 0, sizeof s_e2);
     for (u32 i = 0; i < s_esamp_count; i++) pvkDestroySampler(s_vk.device, s_esamp[i].s, NULL);
     s_esamp_count = 0;
+    memset(s_esamp_ht, 0, sizeof s_esamp_ht);
 }
 
 /* Constants go straight into the shared UBO: vertex at 0, pixel at ps_off.
@@ -8596,7 +8809,12 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
         u32 i = 0; while (i < s_esamp_count && s_esamp[i].key != keyb) i++;
         g_eng_bsamp[g_eng_bst_path][0]++; g_eng_bsamp[g_eng_bst_path][1] += i < s_esamp_count ? i + 1u : s_esamp_count;
     }
-    for (u32 i = 0; i < s_esamp_count; i++) if (s_esamp[i].key == keyb) return s_esamp[i].s;
+    const u32 sh = (u32)(((keyb ^ (keyb >> 23) ^ (keyb >> 47)) * 0x9E3779B97F4A7C15ull) >> 56);
+    { const u16 hit = s_esamp_ht[sh];
+      if (hit && hit <= s_esamp_count && s_esamp[hit - 1u].key == keyb) return s_esamp[hit - 1u].s; }
+    for (u32 i = 0; i < s_esamp_count; i++) {
+        if (s_esamp[i].key == keyb) { s_esamp_ht[sh] = (u16)(i + 1u); return s_esamp[i].s; }
+    }
     if (s_esamp_count >= VK_ENG_SAMP_CACHE) {
         rsx_lim_event(RSX_LIM_VK_SAMP, 0, "sampler table full: the default sampler (wrong filter/wrap) is used");
         return s_vk.sampler;
@@ -8629,6 +8847,7 @@ static VkSampler vk_eng_sampler(const rsx_be_sampler_desc* d)
     if (pvkCreateSampler(s_vk.device, &sci, NULL, &smp) != VK_SUCCESS) return s_vk.sampler;
     s_esamp[s_esamp_count].key = keyb;
     s_esamp[s_esamp_count++].s = smp;
+    s_esamp_ht[sh] = (u16)s_esamp_count;
     return smp;
 }
 
@@ -8702,6 +8921,27 @@ static void vk_eng_image_infos(VkDescriptorImageInfo ii[VK_EU_TEX], VkDescriptor
      * the stand-in), and never a cube or a volume where a 2D texture is read. */
     const vk_eng_pipe* EP = (s_e2.pipeline && s_e2.pipeline <= VK_ENG_MAX_PIPE) ? &s_epipe[s_e2.pipeline - 1] : NULL;
     const u32 cube_mask = EP ? EP->cube_mask : 0u, vol_mask = EP ? EP->vol_mask : 0u;
+    if (__builtin_expect((cube_mask | vol_mask) == 0u, 1)) {
+        const VkImageView dview = s_vk.dummy.view;
+        const VkSampler dsmp = s_vk.sampler;
+        const u32 tm = s_e2.tex_mask;
+        for (u32 u = 0; u < VK_EU_TEX; u++) {
+            const u32 h = ((tm >> u) & 1u) ? s_e2.tex[u] : 0u;
+            if (!h) {
+                ii[u] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, dview, VK_IMAGE_LAYOUT_GENERAL };
+                si[u] = (VkDescriptorImageInfo){ dsmp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+                continue;
+            }
+            VkImageView v = vk_eng_sample_view(h);
+            if (v && h < VK_ENG_MAX_OBJ && s_eobj[h].kind == VK_ENG_TEXTURE &&
+                (s_eobj[h].faces == 6 || s_eobj[h].depth > 1))
+                v = VK_NULL_HANDLE;
+            VkSampler smp = v ? vk_eng_sampler(&s_e2.samp[u]) : dsmp;
+            ii[u] = (VkDescriptorImageInfo){ VK_NULL_HANDLE, v ? v : dview, VK_IMAGE_LAYOUT_GENERAL };
+            si[u] = (VkDescriptorImageInfo){ smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+        }
+        return;
+    }
     for (u32 u = 0; u < VK_EU_TEX; u++) {
         const u32 h = ((s_e2.tex_mask >> u) & 1u) ? s_e2.tex[u] : 0u;
         VkImageView v = h ? vk_eng_sample_view(h) : VK_NULL_HANDLE;
@@ -8749,7 +8989,7 @@ static void vk_eng_write_set(VkDescriptorSet set, VkBuffer ubuf,
     VkWriteDescriptorSet w[4] = {
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
           .dstBinding = RSX_SPIRV_VPCONST_BINDING, .descriptorCount = 1,
-          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &bi[0] },
+          .descriptorType = VK_VPCONST_DESC_TYPE, .pBufferInfo = &bi[0] },
         { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
           .dstBinding = RSX_SPIRV_PSCONST_BINDING, .descriptorCount = 1,
           .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, .pBufferInfo = &bi[1] },
@@ -8819,7 +9059,7 @@ static VkDescriptorSet vk_eng_batch_set(VkBuffer ubuf)
      * a texture change at the dock, 55% of them found the set in the table --
      * takes its set without building the sixteen views and samplers and the
      * table key. VERIFY builds them anyway and compares the key. */
-#define VK_DSM_N 512u
+#define VK_DSM_N 4096u
     static vk_dsm dsm[VK_DSM_N];
     static vk_dset_key dsm_key[VK_DSM_N];
     static u8 dsm_key_ok[VK_DSM_N];
@@ -8941,7 +9181,11 @@ static int vk_batch_reserve(VkDeviceSize vb, VkDeviceSize ib, VkDeviceSize ub,
     if (!s_batch.ualign) {
         VkPhysicalDeviceProperties p;
         pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
-        s_batch.ualign = p.limits.minUniformBufferOffsetAlignment ? p.limits.minUniformBufferOffsetAlignment : 256;
+        VkDeviceSize ua = p.limits.minUniformBufferOffsetAlignment;
+#ifdef __ANDROID__
+        if (p.limits.minStorageBufferOffsetAlignment > ua) ua = p.limits.minStorageBufferOffsetAlignment;
+#endif
+        s_batch.ualign = ua ? ua : 256;
     }
     for (int pass = 0; pass < 2; pass++) {
         const VkDeviceSize v = (s_batch.vcur + 15u) & ~(VkDeviceSize)15u;
@@ -8966,9 +9210,9 @@ static int vk_batch_reserve(VkDeviceSize vb, VkDeviceSize ib, VkDeviceSize ub,
         if (ov_u) rsx_lim_event(RSX_LIM_VK_ARENA_U, 0, "uniform arena full mid-frame: wait, then it grows");
         vk_batch_flush();                       /* idle from here: arenas may grow */
 #ifdef __ANDROID__
-        const VkDeviceSize v_cap = 64ull << 20,  v_flr = 16u << 20;
-        const VkDeviceSize i_cap = 32ull << 20,  i_flr = 8u << 20;
-        const VkDeviceSize u_cap = 128ull << 20, u_flr = 32u << 20;
+        const VkDeviceSize v_cap = 48ull << 20,  v_flr = 32u << 20;
+        const VkDeviceSize i_cap = 24ull << 20,  i_flr = 16u << 20;
+        const VkDeviceSize u_cap = 96ull << 20,  u_flr = 48u << 20;
 #else
         const VkDeviceSize v_cap = 512ull << 20, v_flr = 32u << 20;
         const VkDeviceSize i_cap = 256ull << 20, i_flr = 8u << 20;
@@ -8979,7 +9223,7 @@ static int vk_batch_reserve(VkDeviceSize vb, VkDeviceSize ib, VkDeviceSize ub,
             vk_batch_arena_grow(&s_batch.iarena, ib ? ib : 4u, ov_i, i_cap, i_flr,
                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT, "index") ||
             vk_batch_arena_grow(&s_batch.uarena, ub, ov_u, u_cap, u_flr,
-                                VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "uniform"))
+                                VK_VPCONST_BUF_USAGE, "uniform"))
             return -1;
     }
     VK_LOG("batching: a single draw does not fit the arenas\n");
@@ -8990,6 +9234,16 @@ static int vk_batch_reserve(VkDeviceSize vb, VkDeviceSize ib, VkDeviceSize ub,
 static VkDescriptorSet vk_batch_alloc_set(void)
 {
     if (!s_batch.dpool) {
+#ifdef __ANDROID__
+        VkDescriptorPoolSize ps[4] = {
+            { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, VK_BATCH_SETS },
+            { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_BATCH_SETS },
+            { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_EU_TEX * VK_BATCH_SETS },
+            { VK_DESCRIPTOR_TYPE_SAMPLER, VK_EU_TEX * VK_BATCH_SETS },
+        };
+        VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                           .maxSets = VK_BATCH_SETS, .poolSizeCount = 4, .pPoolSizes = ps };
+#else
         VkDescriptorPoolSize ps[3] = {
             { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2u * VK_BATCH_SETS },
             { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_EU_TEX * VK_BATCH_SETS },
@@ -8997,6 +9251,7 @@ static VkDescriptorSet vk_batch_alloc_set(void)
         };
         VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                            .maxSets = VK_BATCH_SETS, .poolSizeCount = 3, .pPoolSizes = ps };
+#endif
         if (pvkCreateDescriptorPool(s_vk.device, &pci, NULL, &s_batch.dpool) != VK_SUCCESS) {
             VK_LOG("batching: vkCreateDescriptorPool failed\n");
             s_batch.dpool = VK_NULL_HANDLE;
@@ -9408,7 +9663,11 @@ static int vk_eng_ub(VkDeviceSize* ub_out, VkDeviceSize* lead_out)
         if (!s_batch.ualign) {              /* as vk_batch_reserve reads it */
             VkPhysicalDeviceProperties pp;
             pvkGetPhysicalDeviceProperties(s_vk.phys, &pp);
-            s_batch.ualign = pp.limits.minUniformBufferOffsetAlignment ? pp.limits.minUniformBufferOffsetAlignment : 256;
+            VkDeviceSize ua = pp.limits.minUniformBufferOffsetAlignment;
+#ifdef __ANDROID__
+            if (pp.limits.minStorageBufferOffsetAlignment > ua) ua = pp.limits.minStorageBufferOffsetAlignment;
+#endif
+            s_batch.ualign = ua ? ua : 256;
         }
         lead = (VkDeviceSize)s_e2.vs_first * 16u / s_batch.ualign * s_batch.ualign;
     }
@@ -9556,7 +9815,10 @@ static void vk_eng_draw_ex_body(rsx_topology topology, const void* vertices, VkB
     vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
     if (!P->used || stride != P->stride) return;
 #ifdef __ANDROID__
-    P->last_frame = s_vk_frame_seq;
+    if (__builtin_expect(P->last_frame != s_vk_frame_seq, 0)) {
+        P->last_frame = s_vk_frame_seq;
+        P->last_ns = ps3_ft_now();
+    }
 #endif
 
     /* Targets: every member of a set is target A's size (engine contract). */
@@ -9958,8 +10220,13 @@ static void vk_fd_record(u32 vb, u32 vertex_count, u32 stride, u32 ib, u32 index
     if (!index_count || !vk_vb_get(vb, (VkDeviceSize)vertex_count * stride, &b, &o) ||
         !vk_vb_get(ib, (VkDeviceSize)index_count * 4u, &ibb, &io)) return;   /* as draw_vbuf_ib */
 #ifdef __ANDROID__
-    if (s_e2.pipeline && s_e2.pipeline <= VK_ENG_MAX_PIPE)
-        s_epipe[s_e2.pipeline - 1].last_frame = s_vk_frame_seq;
+    if (s_e2.pipeline && s_e2.pipeline <= VK_ENG_MAX_PIPE) {
+        vk_eng_pipe* lp = &s_epipe[s_e2.pipeline - 1];
+        if (__builtin_expect(lp->last_frame != s_vk_frame_seq, 0)) {
+            lp->last_frame = s_vk_frame_seq;
+            lp->last_ns = ps3_ft_now();
+        }
+    }
 #endif
     VkDeviceSize vo, iox, uoff, ubase, ps_dyn;
     const u32 epoch0 = s_dset_gen;
@@ -11519,6 +11786,7 @@ void rsx_vulkan_android_mem_stats_ex(rsx_vk_android_stats* out)
     out->gpu_wait_ns = __atomic_load_n(&s_kz_gpu_wait_ns, __ATOMIC_RELAXED);
     out->flush_wait_ns = __atomic_load_n(&s_kz_flush_ns, __ATOMIC_RELAXED);
     out->acq_wait_ns = __atomic_load_n(&s_kz_acq_ns, __ATOMIC_RELAXED);
+    out->tq_wait_ns = __atomic_load_n(&s_tqw_ns, __ATOMIC_RELAXED);
     rsx_draw_engine_perf_stats(&out->vc_hit, &out->vc_new, &out->ic_hit, &out->pair_hit,
                                &out->fd_fast, &out->vc_hashed_kb, &out->ic_hashed_kb);
     extern void rsx_spirv_opt_stats(unsigned*, unsigned long long*, unsigned long long*);
@@ -11646,11 +11914,17 @@ static int vk_init_all(u32 width, u32 height, const char* title)
     if (s_vk.windowed) {
         if (vk_load_wsi_instance_functions()) {
             vk_window_drop("the driver has no surface functions");
+#ifdef __ANDROID__
+        } else if (!vk_android_create_surface(s_vk.window, s_vk.instance, &s_vk.surface)) {
+            vk_window_drop("vkCreateAndroidSurfaceKHR failed");
+        }
+#else
         } else if (!SDL_Vulkan_CreateSurface(s_vk.window, s_vk.instance, &s_vk.surface)) {
             char why[256];
             snprintf(why, sizeof why, "SDL_Vulkan_CreateSurface failed: %s", SDL_GetError());
             vk_window_drop(why);
         }
+#endif
     }
     if (vk_pick_device()) {
         if (!s_vk.windowed) return -1;
@@ -11908,11 +12182,13 @@ int rsx_vulkan_backend_init(u32 width, u32 height, const char* title)
     return 0;
 }
 
+unsigned long long rsx_vk_tq_busy_ns(void) { return __atomic_load_n(&s_tqb_ns, __ATOMIC_RELAXED); }
+
 static int s_vk_holding;   /* the shutdown hold loop is running: Esc ends it (pump_messages) */
 void rsx_vulkan_backend_shutdown(void)
 {
     vk_tq_stop();                        /* PS3RECOMP_VK_THREADED: drain, real entry points back */
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (s_bt_on)                         /* (rsx-par) PS3RECOMP_VK_BT */
         VK_LOG("backend thread: %llu binds not resent, surface views %llu from the memo / %llu asked\n",
                (unsigned long long)s_bt_dedup_n, (unsigned long long)s_bt_sv_hit, (unsigned long long)s_bt_sv_miss);

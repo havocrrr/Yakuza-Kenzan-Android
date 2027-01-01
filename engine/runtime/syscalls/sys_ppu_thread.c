@@ -197,6 +197,15 @@ static void* ppu_host_thread_proc(void* param)
      * USER_INITIATED. */
     ps3_host_qos_self(info->priority < PS3_HOST_QOS_PPU_INTERACTIVE_BELOW);
     ps3_host_place_self(PS3_PLACE_PPU);   /* PS3_CPU_PLACE (host_place.h) */
+#ifdef __ANDROID__
+    { char _tn[16]; snprintf(_tn, sizeof _tn, "ppu_%.11s", info->name[0] ? info->name : "w"); pthread_setname_np(pthread_self(), _tn);
+      /* Pin background file-I/O to Little cores; v42: allow live-toggleable Little-core offload for _cellsurMixerMain */
+      if (strstr(info->name, "FileAccess") || strstr(info->name, "ImageAccess")) {
+          extern void kz_perf_pin_little_core(const char*); kz_perf_pin_little_core(_tn);
+      } else if (strstr(info->name, "cellsurMix") || strstr(info->name, "surMix")) {
+          extern void kz_perf_register_audio_mixer(const char*); kz_perf_register_audio_mixer(_tn);
+      } }
+#endif
 
 #ifdef _WIN32
     /* Reserve stack for the STACK_OVERFLOW handler, same as main() does for the

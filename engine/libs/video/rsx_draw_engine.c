@@ -251,10 +251,15 @@ extern u32 ppu_vm_size;
 #define ENG_MAX_VTEXTURES  64
 #ifdef __ANDROID__
 #define ENG_MAX_PIPELINES  8192
-#define ENG_VC_SIZE        32768u
-#define ENG_IC_SIZE        16384u
+#define ENG_VC_SIZE        524288u
+#define ENG_IC_SIZE        32768u
+#ifdef __ANDROID__
 #define ENG_VC_BUDGET      (128ull << 20)
-#define ENG_IC_BUDGET      (32ull << 20)
+#define ENG_IC_BUDGET      (24ull << 20)
+#else
+#define ENG_VC_BUDGET      (192ull << 20)
+#define ENG_IC_BUDGET      (48ull << 20)
+#endif
 #else
 #define ENG_MAX_PIPELINES  32768   /* (rsx5) was 8192: the opening fight alone builds ~1200; pipelines are never evicted */
 #define ENG_VC_SIZE        65536u
@@ -5147,7 +5152,7 @@ typedef struct {
     u64 key, content;
     u32 vbuf, bytes, n;
     u16 stride;
-    u16 next;                    /* PS3RECOMP_ENG_PREFETCH: the entry the next draw used, index + 1 (mod 64K) */
+    u32 next;                    /* (v33) u32 so ENG_VC_SIZE=262144 on Android does not truncate mod 64K */
     u32 last_frame, seen_frame, skip_until;
     u8 seen, changes;
     u8 wt_ok;                    /* rsx_wtrack: spans armed, wt_content is their hash */
@@ -5195,11 +5200,11 @@ static int eng_prefetch_on(void)
  * draw's entry is still in cache when this draw's is linked to it. */
 #define ENG_CACHE_PREDICT(TABLE, PREV, E) do { \
     if (eng_prefetch_on()) { \
-        const u16 me_ = (u16)((u32)((E) - (TABLE)) + 1u); \
+        const u32 me_ = (u32)((E) - (TABLE)) + 1u; \
         if ((PREV) && (PREV) != (E)) (PREV)->next = me_; \
         (PREV) = (E); \
         if ((E)->next) { \
-            const char* p_ = (const char*)&(TABLE)[(u16)((E)->next - 1u)]; \
+            const char* p_ = (const char*)&(TABLE)[(u32)((E)->next - 1u)]; \
             __builtin_prefetch(p_, 0, 3); \
             __builtin_prefetch(p_ + sizeof *(E) - 1u, 0, 3); \
         } \
@@ -5282,7 +5287,7 @@ static void eng_vc_drop(eng_vc_entry* e)
  * takes the same bytes in two different frames in a row) and now goes too.
  * PS3RECOMP_ENG_VCACHE_PRUNE=1 = keep every key drawn in the last 60 frames
  * (v0.2.13); 2 (default) = this. */
-#define ENG_VC_KEEP 60u
+#define ENG_VC_KEEP 16u
 #define ENG_VC_KEEP_NEW 2u
 /* (perf60) PS3RECOMP_ENG_VCACHE_PRUNE=3 (default; 2 = the above): no cliff.
  * With more than half the table drawn in the last 60 frames the cache still
@@ -5525,7 +5530,7 @@ typedef struct {
     u8 seen, changes;
     u8 wt_ok;                    /* rsx_wtrack: runs armed, wt_content is their hash */
     u8 unhashed;                 /* (rsx-vtx) PS3RECOMP_ENG_LAZY_HASH: seen once, bytes not hashed yet */
-    u16 next;                    /* PS3RECOMP_ENG_PREFETCH: the entry the next draw used, index + 1 */
+    u32 next;                    /* (v33) matches ENG_CACHE_PREDICT u32 */
     u64 wt_stamp, wt_content;
     /* (rsx-vtx) PS3RECOMP_ENG_PAIR_MEMO: the vertex-cache entry an index-cache
      * hit drew from last time, and what it took to find it (eng_pair_try).
@@ -5541,7 +5546,7 @@ typedef struct {
         const u8* host[ENG_PAIR_WAYS][2];   /* its merged guest spans (host pointers) */
         u32 len[ENG_PAIR_WAYS][2];
         u32 xgen[ENG_PAIR_WAYS]; /* g_gcm_xlate_gen then */
-        u16 vidx[ENG_PAIR_WAYS]; /* its slot in s_vc */
+        u32 vidx[ENG_PAIR_WAYS]; /* (v33) u32: ENG_VC_SIZE is 262144 on Android (u16 truncated 75% of slots) */
         u8 n[ENG_PAIR_WAYS];     /* spans */
         u8 next;                 /* the way a new signature takes next */
     } pair;
@@ -5873,7 +5878,7 @@ static void eng_pair_note(eng_ic_entry* e, const eng_vc_entry* ve, u64 sig, u32 
     }
     e->pair.n[w] = (u8)s_vcp_nm;
     e->pair.vkey[w] = ve->key;
-    e->pair.vidx[w] = (u16)(ve - s_vc);
+    e->pair.vidx[w] = (u32)(ve - s_vc);
     e->pair.xgen[w] = xgen;
     e->pair.sig[w] = sig;
 }
@@ -6937,9 +6942,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
               for (u32 i = 0; i < g.n_zdepths; i++)
                   if (g.zdepths[i].handle && g.zdepths[i].location == t.location &&
                       g.zdepths[i].offset == t.offset && current_zslot != i) {
-                      s_tex_volatile = 1;
                       const u32 snap = eng_zdepth_snapshot_sized(i, t.width, t.height);
                       if (snap) textures[u] = snap;
+                      else s_tex_volatile = 1; /* (v33) i != current_zslot is read-only until next clear/surf change */
                       eng_shres_check_lookup(&g.zdepths[i], &t, u);   /* [shadow] */
                       break;
                   }
@@ -7088,9 +7093,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
             for (u32 i = 0; i < g.n_zdepths; i++)
                 if (g.zdepths[i].location == t.location &&
                     g.zdepths[i].offset == t.offset && current_zslot != i) {
-                    s_tex_volatile = 1;   /* (rnd1) */
                     const u32 snap = eng_zdepth_snapshot_sized(i, t.width, t.height);
                     if (snap) textures[u] = snap;
+                    else s_tex_volatile = 1; /* (v33) i != current_zslot is read-only until next clear/surf change */
                     eng_shres_check_lookup(&g.zdepths[i], &t, u);   /* [shadow] */
                     break;
                 }
@@ -7322,10 +7327,60 @@ static unsigned long long s_ov_t0;
 static volatile int s_kz_step_on;
 #include "rsx_draw_fast.inc"    /* (fastdraw) PS3RECOMP_ENG_FASTDRAW */
 
+/* (v22 Android) Half-rate shadow maps (15Hz updates): on odd frames after boot,
+ * skip clears and caster draws targeting Kenzan's shadow maps (either in Kenzan's
+ * 0x02590000..0x02D90000 shadow memory on zeta or color0, or any non-main-scene
+ * depth-only shadow pass with M_COLOR_MASK == 0) so the main pass reuses the
+ * previous even frame's intact shadow map. Logs skipped counts every 300 frames. */
+static inline int kz_shadow_skip_frame(int is_clear)
+{
+#ifdef __ANDROID__
+    static int s_hr = -1;
+    static unsigned long long s_skip_draws = 0, s_skip_clears = 0;
+    static u32 s_last_log_f = 0;
+    static u32 s_last_c0 = 0, s_last_z = 0, s_last_w = 0, s_last_h = 0, s_last_cm = 0;
+    if (__builtin_expect(s_hr < 0, 0)) {
+        const char* e = getenv("KZ_SHADOW_HALF_RATE");
+        s_hr = (e && e[0] == '1') ? 1 : 0;
+        fprintf(stderr, "[kz-shadow] half-rate shadow maps: %s (v25 default off to prevent shadow flicker; KZ_SHADOW_HALF_RATE=1 = on)\n",
+                s_hr ? "on" : "off");
+    }
+    if (!s_hr || g.frames <= 60u) return 0;
+    if (g.frames >= s_last_log_f + 300u) {
+        s_last_log_f = g.frames;
+        fprintf(stderr, "[kz-shadow] frame %u: skipped draws=%llu clears=%llu (last c0=%08X z=%08X clip=%ux%u cmask=%08X)\n",
+                g.frames, s_skip_draws, s_skip_clears, s_last_c0, s_last_z, s_last_w, s_last_h, s_last_cm);
+    }
+    if ((g.frames & 1u) == 0u) return 0;
+    rsx_dsp_surface sf;
+    rsx_dsp_get_surface(&g.rsx, &sf);
+    const u32 c0 = sf.color_offset[0];
+    const u32 zo = sf.zeta_offset;
+    const u32 cmask = rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
+    const int in_kz_shadow_mem =
+        ((zo >= 0x02590000u && zo < 0x02D90000u) || (c0 >= 0x02590000u && c0 < 0x02D90000u)) &&
+        sf.clip_w >= 128u && sf.clip_h >= 128u;
+    const int generic_depth_shadow =
+        (cmask == 0u) &&
+        sf.clip_w >= 256u && sf.clip_h >= 256u &&
+        sf.clip_w <= 2048u && sf.clip_h <= 2048u &&
+        !(sf.clip_w == 1280u && sf.clip_h == 720u);
+    if (in_kz_shadow_mem || generic_depth_shadow) {
+        if (is_clear) s_skip_clears++; else s_skip_draws++;
+        s_last_c0 = c0; s_last_z = zo; s_last_w = sf.clip_w; s_last_h = sf.clip_h; s_last_cm = cmask;
+        return 1;
+    }
+#else
+    (void)is_clear;
+#endif
+    return 0;
+}
+
 static void sink_end_body(void* user, const rsx_dispatch* r)
 {
     (void)user; (void)r;
     if (!g.ready) return;
+    if (__builtin_expect(kz_shadow_skip_frame(0), 0)) { dc_reset(); return; }
     if (++s_draw_serial == 0) s_draw_serial = 1;
     const u32 prim = g.rsx.current_primitive;
     /* (rnd1) PS3RECOMP_ENG_DELTA: the parts of the previous draw's work that
@@ -8758,6 +8813,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
 {
     (void)user; (void)r;
     if (!g.ready) return;
+    if (__builtin_expect(kz_shadow_skip_frame(1), 0)) return;
     s_dl_ev++;   /* (rnd1) PS3RECOMP_ENG_DELTA: the next draw goes the whole way */
     u32 targets[RSX_BE_MAX_COLOR_TARGETS];
     const u32 n_targets = eng_current_target_set(targets);

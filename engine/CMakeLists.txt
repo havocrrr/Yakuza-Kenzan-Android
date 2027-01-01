@@ -194,6 +194,14 @@ else()
     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
     if(ANDROID)
         target_link_libraries(ps3recomp_runtime PUBLIC android log)
+        if(EXISTS "/tmp/tc/build-adrenotools/libadrenotools.a")
+            target_include_directories(ps3recomp_runtime PRIVATE "/tmp/tc/libadrenotools/include")
+            target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_HAVE_ADRENOTOOLS=1)
+            target_link_libraries(ps3recomp_runtime PUBLIC
+                "/tmp/tc/build-adrenotools/libadrenotools.a"
+                "/tmp/tc/build-adrenotools/lib/linkernsbypass/liblinkernsbypass.a")
+            message(STATUS "  adrenotools:  enabled (Mesa Turnip custom Vulkan driver loader)")
+        endif()
     endif()
 endif()
 
@@ -448,7 +456,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         # tree's caches carry CMAKE_C_FLAGS_RELEASE="" and CMAKE_CXX_FLAGS_RELEASE="",
         # and clang-cl with no /O flag compiles at /Od -- a "Release" runtime
         # was unoptimised without a word. Duplicating a default -O2 is harmless.
-        $<$<CONFIG:Release,RelWithDebInfo>:-O2>
+        $<$<CONFIG:Release,RelWithDebInfo>:-O3>
     )
     # SSE4.1 (any x86-64 since ~2008): pshufb/blendv for spu_shufb, the
     # hottest SPU op in lifted audio code. Probed rather than assumed: recent

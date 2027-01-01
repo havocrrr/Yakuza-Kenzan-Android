@@ -1033,6 +1033,29 @@ SPU__NV_INLINE u128 spu__ln_fa(u128 a, u128 b, uint32_t negb) {
                                       vtstq_u32(eu, vdupq_n_u32(0x7FFFFFFFu)));
     return spu__nv_u128(spu__ln_flush(vaddq_u32(su, away)));
 }
+#if defined(SPU_FAST_NEON_VIDEO) && SPU_FAST_NEON_VIDEO
+/* v43t: Opt-in native single-instruction NEON float math strictly for CRI Sofdec
+ * video decoder SPUs (CFTPS3SPU YUV->RGB & MPVPS3SPU MPEG-2 IDCT), where values
+ * are bounded pixel/DCT coefficients (never extended-exponent) and 1 ULP << 1/255. */
+SPU__NV_INLINE u128 spu_fa_lean(u128 a, u128 b) {
+    return spu__nv_u128(vreinterpretq_u32_f32(vaddq_f32(vld1q_f32(a._f32), vld1q_f32(b._f32))));
+}
+SPU__NV_INLINE u128 spu_fs_lean(u128 a, u128 b) {
+    return spu__nv_u128(vreinterpretq_u32_f32(vsubq_f32(vld1q_f32(a._f32), vld1q_f32(b._f32))));
+}
+SPU__NV_INLINE u128 spu_fm_lean(u128 a, u128 b) {
+    return spu__nv_u128(vreinterpretq_u32_f32(vmulq_f32(vld1q_f32(a._f32), vld1q_f32(b._f32))));
+}
+SPU__NV_INLINE u128 spu_fma_lean(u128 a, u128 b, u128 c) {
+    return spu__nv_u128(vreinterpretq_u32_f32(vfmaq_f32(vld1q_f32(c._f32), vld1q_f32(a._f32), vld1q_f32(b._f32))));
+}
+SPU__NV_INLINE u128 spu_fms_lean(u128 a, u128 b, u128 c) {
+    return spu__nv_u128(vreinterpretq_u32_f32(vfmaq_f32(vnegq_f32(vld1q_f32(c._f32)), vld1q_f32(a._f32), vld1q_f32(b._f32))));
+}
+SPU__NV_INLINE u128 spu_fnms_lean(u128 a, u128 b, u128 c) {
+    return spu__nv_u128(vreinterpretq_u32_f32(vfmsq_f32(vld1q_f32(c._f32), vld1q_f32(a._f32), vld1q_f32(b._f32))));
+}
+#else
 SPU__NV_INLINE u128 spu_fa_lean(u128 a, u128 b) { return spu__ln_fa(a, b, 0); }
 SPU__NV_INLINE u128 spu_fs_lean(u128 a, u128 b) { return spu__ln_fa(a, b, 0x80000000u); }
 SPU__NV_INLINE u128 spu_fm_lean(u128 a, u128 b) {
@@ -1063,6 +1086,7 @@ SPU__NV_INLINE u128 spu__ln_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t 
 SPU__NV_INLINE u128 spu_fma_lean(u128 a, u128 b, u128 c)  { return spu__ln_fma(a, b, c, 0, 0); }
 SPU__NV_INLINE u128 spu_fms_lean(u128 a, u128 b, u128 c)  { return spu__ln_fma(a, b, c, 0, 0x80000000u); }
 SPU__NV_INLINE u128 spu_fnms_lean(u128 a, u128 b, u128 c) { return spu__ln_fma(a, b, c, 0x80000000u, 0); }
+#endif
 SPU__NV_INLINE int32x4_t spu__ln_key(uint32x4_t x) {
     const uint32x4_t f = spu__ln_flush(x);
     return vreinterpretq_s32_u32(veorq_u32(f, vshrq_n_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(f), 31)), 1)));
@@ -1339,6 +1363,26 @@ static inline int spu__cfl_fast_ok(uint32x4_t x, int scale, uint32x4_t* zero_mas
     *zero_mask = vceqq_u32(e, vdupq_n_u32(0));
     return 1;
 }
+#if defined(SPU_FAST_NEON_VIDEO) && SPU_FAST_NEON_VIDEO
+static inline u128 spu_cflts(u128 a, int i8) {
+    const int scale = 173 - (i8 & 0xFF);
+    if (scale >= 0 && scale <= 126) {
+        float32x4_t f = vld1q_f32(a._f32);
+        if (scale != 0) f = vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + scale) << 23)));
+        u128 r; vst1q_s32(r._s32, vcvtq_s32_f32(f)); return r;
+    }
+    return spu_cflts_exact(a, i8);
+}
+static inline u128 spu_cfltu(u128 a, int i8) {
+    const int scale = 173 - (i8 & 0xFF);
+    if (scale >= 0 && scale <= 126) {
+        float32x4_t f = vld1q_f32(a._f32);
+        if (scale != 0) f = vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + scale) << 23)));
+        u128 r; vst1q_u32(r._u32, vcvtq_u32_f32(f)); return r;
+    }
+    return spu_cfltu_exact(a, i8);
+}
+#else
 static inline u128 spu_cflts(u128 a, int i8) {
     const int scale = 173 - (i8 & 0xFF);
     const uint32x4_t x = vld1q_u32(a._u32); uint32x4_t z;
@@ -1353,6 +1397,7 @@ static inline u128 spu_cfltu(u128 a, int i8) {
     const float32x4_t f = vmulq_f32(vreinterpretq_f32_u32(x), vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + scale) << 23)));
     u128 r; vst1q_u32(r._u32, vbicq_u32(vcvtq_u32_f32(f), z)); return r;
 }
+#endif
 #elif SPU_X86_SIMD
 /* The NEON fast path's twin. cvttps_epi32 truncates toward zero but turns every overflow into
  * 0x80000000, so the positive side is saturated by hand; x86 has no unsigned conversion before
@@ -1419,10 +1464,33 @@ static inline u128 spu_cfltu(u128 a, int i8) {
 static inline u128 spu_cflts(u128 a, int i8) { return spu_cflts_exact(a, i8); }
 static inline u128 spu_cfltu(u128 a, int i8) { return spu_cfltu_exact(a, i8); }
 #endif
+#if defined(SPU_FAST_NEON_VIDEO) && SPU_FAST_NEON_VIDEO && defined(__ARM_NEON)
+static inline u128 spu_csflt(u128 a, int i8) {
+    const int scale = 155 - (i8 & 0xFF);
+    if (scale >= 0 && scale <= 126) {
+        float32x4_t f = vcvtq_f32_s32(vld1q_s32(a._s32));
+        if (scale != 0) f = vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 - scale) << 23)));
+        u128 r; vst1q_f32(r._f32, f); return r;
+    }
+    u128 r; for (int i = 0; i < 4; i++) { const int32_t v = a._s32[i];
+        r._u32[i] = v ? spu__sf_pack(v < 0 ? 0x80000000u : 0, v < 0 ? 0u - (uint32_t)v : (uint32_t)v, -scale) : 0; } return r;
+}
+static inline u128 spu_cuflt(u128 a, int i8) {
+    const int scale = 155 - (i8 & 0xFF);
+    if (scale >= 0 && scale <= 126) {
+        float32x4_t f = vcvtq_f32_u32(vld1q_u32(a._u32));
+        if (scale != 0) f = vmulq_f32(f, vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 - scale) << 23)));
+        u128 r; vst1q_f32(r._f32, f); return r;
+    }
+    u128 r; for (int i = 0; i < 4; i++) { const uint32_t v = a._u32[i];
+        r._u32[i] = v ? spu__sf_pack(0, v, -scale) : 0; } return r;
+}
+#else
 static inline u128 spu_csflt(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const int32_t v = a._s32[i];
     r._u32[i] = v ? spu__sf_pack(v < 0 ? 0x80000000u : 0, v < 0 ? 0u - (uint32_t)v : (uint32_t)v, -(155 - (i8 & 0xFF))) : 0; } return r; }
 static inline u128 spu_cuflt(u128 a, int i8) { u128 r; for (int i = 0; i < 4; i++) { const uint32_t v = a._u32[i];
     r._u32[i] = v ? spu__sf_pack(0, v, -(155 - (i8 & 0xFF))) : 0; } return r; }
+#endif
 
 #if SPU_X86_SIMD
 /* SPU_CG_CVT (spu-cg, 2026-11-10; default 1, -DSPU_CG_CVT=0 = the scalar lanes above): csflt /
@@ -2267,7 +2335,13 @@ static inline u128 spu_mpys(u128 a, u128 b) {
     return spu__st(vreinterpretq_u32_s32(vshrq_n_s32(p, 16)));
 }
 static inline u128 spu_sumb(u128 a, u128 b) {
+#if defined(__ARM_FEATURE_DOTPROD)
+    const uint8x16_t ones = vdupq_n_u8(1);
+    const uint32x4_t sa = vdotq_u32(vdupq_n_u32(0), vreinterpretq_u8_u32(spu__ld(a)), ones);
+    const uint32x4_t sb = vdotq_u32(vdupq_n_u32(0), vreinterpretq_u8_u32(spu__ld(b)), ones);
+#else
     const uint32x4_t sa = vpaddlq_u16(vpaddlq_u8(vreinterpretq_u8_u32(spu__ld(a)))), sb = vpaddlq_u16(vpaddlq_u8(vreinterpretq_u8_u32(spu__ld(b))));
+#endif
     return spu__st(vorrq_u32(vshlq_n_u32(sb, 16), sa));
 }
 static inline u128 spu_ceqbi(u128 a, int32_t imm) {
